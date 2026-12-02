@@ -186,6 +186,88 @@ is waited out and retried, since nothing was served or charged. Nothing else is
 retried, and a billing quota (`QuotaExceededError`) never is. An empty window is an
 empty replay, not an error.
 
+## NautilusTrader
+
+Polymarket stopped serving its CLOB `/orderbook-history` endpoint around
+2026-02-20, and NautilusTrader's `PolymarketDataLoader` dropped its order-book
+history methods with it ([nautilus_trader#3635](https://github.com/nautechsystems/nautilus_trader/issues/3635)).
+`supagamma.integrations.nautilus` turns SupaGamma's Polymarket data into
+NautilusTrader `OrderBookDelta` and `TradeTick` objects and writes them to a
+`ParquetDataCatalog`, so a Polymarket strategy can be backtested on recorded
+books again.
+
+```bash
+pip install "supagamma[nautilus]"   # NautilusTrader needs Python 3.12+; tested on 1.231
+```
+
+```python
+from datetime import datetime, timezone
+from supagamma import SupaGamma
+from supagamma.integrations import nautilus as sgn
+
+client = SupaGamma(api_key="sg_...")
+instrument = sgn.binary_option(        # same id as Nautilus's Polymarket adapter
+    condition_id="0x...", token_id="7132...", outcome="Yes", price_increment="0.01"
+)
+start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+end = datetime(2026, 11, 1, 14, tzinfo=timezone.utc)
+
+deltas = sgn.load_book_snapshots(client, "1254468", instrument, start, end)
+trades = sgn.load_trades(client, instrument, start, end)
+catalog = sgn.write_catalog("./catalog", instrument, deltas, trades)
+```
+
+A full runnable backtest (a `BacktestEngine` with an L2 venue and a toy
+strategy) is in [`examples/nautilus_backtest.py`](examples/nautilus_backtest.py).
+
+**What data, from where**
+
+| Loader | Source | Coverage | Granularity |
+|---|---|---|---|
+| `load_book_snapshots` | `GET /v1/download/orderbook`, filtered to one token on the server | markets SupaGamma snapshots (`client.markets.get(id)["data_from"]`) | full book every 5 s to 15 min, by time to expiry |
+| `load_book_deltas` | `GET /v1/download/raw`, `polymarket_l2_deltas` | since 2026-06-13, the ~2,000 tokens the recorder follows (volume-ranked, refreshed through the day), not every market | every `book` and `price_change` the venue sent |
+| `load_trades` | `GET /v1/download/trades`, narrowed to the token | every on-chain fill since 2024-02-01 | one tick per maker fill, block time |
+
+Each `load_*` call is metered like any download. Each has a pure twin
+(`deltas_from_snapshots`, `deltas_from_tape`, `trades_from_fills`, plus
+`trades_from_tape` for the venue's `last_trade_price` prints) that converts rows
+you already have, at no cost.
+
+**The delta tape is venue-wide.** `polymarket_l2_deltas` has no per-market
+filter: a window downloads every recorded token (about 9-10 million rows, several
+GB, per day) and the loader keeps one. Keep windows to hours, check
+`client.download.raw_estimate(...)` first, and pass `save_to=` to keep the file.
+`read_tape(path)` + `deltas_from_tape(...)` then convert any other token from it
+offline. One request returns at most 2,000,000 rows (roughly the first five hours
+of a busy day); a response that fills the limit raises a `TruncationWarning`.
+
+**How rows become Nautilus objects** (this mirrors Nautilus's live Polymarket
+adapter, so a backtest sees what a live strategy would):
+
+- A `book` frame or a snapshot becomes `CLEAR` plus one `ADD` per level, every
+  delta flagged `F_SNAPSHOT`, the last also `F_LAST`. An empty book is a lone
+  `CLEAR` with `F_LAST`.
+- A `price_change` frame becomes one batch per token, `F_LAST` on its last delta.
+  Size 0 is a `DELETE`; any other size is the level's new absolute size
+  (`UPDATE`). Changes before the window's first `book` for that token are dropped,
+  so start the window a little early.
+- After a `tick_size_change`, changes are dropped until the next `book`, as the
+  live adapter does. A tick finer than the instrument's precision raises
+  `ValueError`: rebuild the instrument with the finer `price_increment`.
+- `ts_event` is the venue's timestamp; `ts_init` is SupaGamma's receive time
+  (`recv_ts`) where known. Both in nanoseconds. `sequence` is 0, because
+  Polymarket publishes none.
+- A book price that does not fit the instrument's precision raises; it is never
+  rounded into another level.
+- Fills: the archive's `side` is the maker's, so the aggressor is the other side.
+  Size is converted from collateral to shares (`size / price`). The taker order's
+  own fill row repeats the makers' volume and is skipped
+  (`include_taker_fills=True` keeps it). `trade_id` is a 32-hex digest of the row
+  id, because Nautilus caps trade ids at 36 characters.
+
+Pass a `ConversionStats()` as `stats=` to see what was converted and skipped
+(snapshots, changes, changes before the first snapshot, reconnect gaps, dust).
+
 ## Big pulls: stream to disk, or export
 
 A download is read into memory by default (`result.content`), which is fine for a day of trades and not for a month of orderbook. Pass `save_to=` and the body is written to disk as it arrives, so memory stays flat whatever the size:
@@ -330,6 +412,11 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
 
 **Unreleased**
 
+- `supagamma.integrations.nautilus` (`pip install "supagamma[nautilus]"`, Python
+  3.12+): Polymarket L2 snapshots, the delta tape and on-chain fills as
+  NautilusTrader `OrderBookDelta` / `TradeTick` objects, a `BinaryOption` builder
+  matching the Polymarket adapter's instrument ids, and a `ParquetDataCatalog`
+  writer. NautilusTrader is imported lazily; the base package gains no dependency.
 - `client.replay(market_id, start, end)`: order-book replay over
   `/v1/download/orderbook`, with `.at()`, `.books_at()`, an `interval=` grid and
   `.to_pandas()`. Pages oldest first with flat memory; sync and async.
@@ -437,7 +524,8 @@ descriptions, titles and examples are ignored. After `--update`, fix whatever
 ## Requirements
 
 Python 3.9+. The only runtime dependency is `httpx`; `pyarrow` is optional
-(`supagamma[parquet]`) and `pandas` is optional (`supagamma[pandas]`).
+(`supagamma[parquet]`), `pandas` is optional (`supagamma[pandas]`), and so is
+NautilusTrader (`supagamma[nautilus]`, which needs Python 3.12+).
 
 ## Licence
 
