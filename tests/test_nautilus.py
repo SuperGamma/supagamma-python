@@ -236,6 +236,64 @@ def test_gap_markers_are_counted(instrument: Any) -> None:
     assert stats.gap_markers == 1
 
 
+def test_gap_marker_holds_changes_until_the_next_book(instrument: Any) -> None:
+    marker = frame({"event": "gap_marker", "shard": 3, "reason": "ws_reconnect"})
+    rows = [
+        tape()[0],
+        {"recv_ts": T0 + 100, "frame": marker},
+        tape()[2],  # two TOKEN changes during the hold
+        {"recv_ts": T0 + 1_500, "frame": book(TOKEN, T0 + 1_499, [("0.45", "9")], [])},
+        tape()[3],  # after the re-anchor: applied
+    ]
+    stats = sgn.ConversionStats()
+    deltas = sgn.deltas_from_tape(rows, instrument, stats=stats)
+    assert stats.gap_markers == 1 and stats.changes_after_gap == 2
+    assert stats.snapshots == 2 and stats.changes == 1
+    assert deltas[-1].action == BookAction.DELETE
+
+
+def test_rows_without_recv_ts_are_skipped_and_counted(instrument: Any) -> None:
+    stats = sgn.ConversionStats()
+    rows = [
+        *tape(),
+        {"recv_ts": None, "frame": book(TOKEN, T0, [], [])},
+        {"frame": book(TOKEN, T0, [], [])},
+    ]
+    deltas = sgn.deltas_from_tape(rows, instrument, stats=stats)
+    assert stats.missing_recv_ts == 2
+    assert deltas == sgn.deltas_from_tape(tape(), instrument)
+
+
+def test_size_underflow_is_skipped_not_deleted() -> None:
+    whole = sgn.binary_option(COND, TOKEN, outcome="Yes", size_increment="1")
+    rows = [
+        {"recv_ts": T0, "frame": book(TOKEN, T0, [("0.48", "50"), ("0.47", "0.2")], [])},
+        {"recv_ts": T0 + 1, "frame": change(T0 + 1, (TOKEN, "0.48", "0.3", "BUY"))},
+    ]
+    stats = sgn.ConversionStats()
+    deltas = sgn.deltas_from_tape(rows, whole, stats=stats)
+    assert stats.size_underflow == 2  # the 0.2 level and the 0.3 update
+    assert all(d.action != BookAction.DELETE for d in deltas)
+    assert [d.action for d in deltas] == [BookAction.CLEAR, BookAction.ADD]
+
+
+def test_token_ids_must_be_ascii_digits() -> None:
+    arabic_indic = chr(0x661) + chr(0x662)  # str.isdigit() accepts these; the route does not
+    with pytest.raises(ValueError, match="token_id"):
+        sgn.binary_option(COND, arabic_indic, outcome="Yes")
+    with pytest.raises(ValueError, match="token_id"):
+        sgn.binary_option(COND, "1" * 81, outcome="Yes")
+
+
+def test_binary_option_normalises_increments_and_checks_fees() -> None:
+    inst = sgn.binary_option(COND, TOKEN, outcome="Yes", price_increment="1E-3", taker_fee="0.02")
+    assert inst.price_precision == 3 and str(inst.price_increment) == "0.001"
+    assert str(inst.taker_fee) == "0.02"
+    for bad in ("abc", "NaN", True, None):
+        with pytest.raises(ValueError, match="fee"):
+            sgn.binary_option(COND, TOKEN, outcome="Yes", maker_fee=bad)
+
+
 def test_empty_book_clears_with_f_last(instrument: Any) -> None:
     deltas = sgn.deltas_from_tape([{"recv_ts": T0, "frame": book(TOKEN, T0, [], [])}], instrument)
     assert len(deltas) == 1
@@ -292,8 +350,6 @@ def test_bad_frames_raise_shape_errors(instrument: Any) -> None:
 
     with pytest.raises(ResponseShapeError):
         sgn.deltas_from_tape([{"recv_ts": T0, "frame": "{" + TOKEN}], instrument)
-    with pytest.raises(ResponseShapeError):
-        sgn.deltas_from_tape([{"recv_ts": None, "frame": book(TOKEN, T0, [], [])}], instrument)
 
 
 # --- snapshots --------------------------------------------------------------------------------
@@ -393,6 +449,17 @@ def test_fills_are_sorted_and_dust_and_off_grid_handled(instrument: Any) -> None
     assert str(ticks[0].price) == "0.53"
 
 
+def test_fills_without_ids_or_log_index_get_distinct_trade_ids(instrument: Any) -> None:
+    tx = "0x" + "3c" * 32
+    rows = [
+        fill(trade_id=None, transaction_hash=tx, log_index=None),
+        fill(trade_id=None, transaction_hash=tx, log_index=None, side="sell"),
+        fill(trade_id=None, transaction_hash=None, log_index=None),
+    ]
+    ticks = sgn.trades_from_fills(rows, instrument)
+    assert len({t.trade_id.value for t in ticks}) == 3
+
+
 def test_tape_trades_use_the_venue_aggressor(instrument: Any) -> None:
     def ltp(side: str, ts: int) -> str:
         return frame(
@@ -454,6 +521,17 @@ def test_write_catalog_round_trip(tmp_path: Path, instrument: Any) -> None:
     assert len(back) == len(deltas)
     assert [d.flags for d in back] == [d.flags for d in deltas]
     assert len(catalog.trade_ticks(instrument_ids=[str(instrument.id)])) == 1
+
+
+def test_write_catalog_never_overwrites(tmp_path: Path, instrument: Any) -> None:
+    deltas = sgn.deltas_from_tape(tape(), instrument)
+    catalog = sgn.write_catalog(tmp_path / "c", instrument, deltas)
+    # the same window again: skipped, the existing file stays
+    sgn.write_catalog(catalog, instrument, deltas)
+    assert len(catalog.order_book_deltas(instrument_ids=[str(instrument.id)])) == len(deltas)
+    # an overlapping window: refused
+    with pytest.raises(ValueError, match="disjoint"):
+        sgn.write_catalog(catalog, instrument, deltas[:-2])  # same start, earlier end
 
 
 # NautilusTrader's engine calls deprecated pandas APIs (Timestamp.utcnow, the 'd' unit);
@@ -527,6 +605,39 @@ def test_load_book_deltas_keeps_the_file_when_asked(
         sgn.load_book_deltas(client, instrument, START, END, save_to=target)
     assert target.exists()
     assert len(sgn.deltas_from_tape(sgn.read_tape(target), instrument)) == 8
+
+
+def test_load_book_deltas_save_to_a_directory(client: Any, instrument: Any, tmp_path: Path) -> None:
+    headers = {"content-disposition": 'attachment; filename="polymarket_l2_deltas.parquet"'}
+    with respx.mock(base_url=BASE) as router:
+        router.get("/v1/download/raw").mock(
+            return_value=httpx.Response(200, content=parquet_bytes(tape()), headers=headers)
+        )
+        deltas = sgn.load_book_deltas(client, instrument, START, END, save_to=tmp_path)
+    assert len(deltas) == 8
+    assert [f.name for f in tmp_path.iterdir()] == ["polymarket_l2_deltas.parquet"]
+
+
+def test_load_trades_validates_before_any_request(client: Any, instrument: Any) -> None:
+    with respx.mock(base_url=BASE) as router:
+        for kwargs in ({"limit": 0}, {"limit": 1_000_001}, {"limit": True}):
+            with pytest.raises(ValueError, match="limit"):
+                sgn.load_trades(client, instrument, START, END, **kwargs)
+        with pytest.raises(ValueError, match="start must be before end"):
+            sgn.load_trades(client, instrument, END, START, limit=10)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            sgn.load_trades(client, instrument, datetime(2026, 11, 1), limit=10)
+        assert not router.calls
+
+
+def test_load_trades_accepts_strings_and_one_sided_windows(client: Any, instrument: Any) -> None:
+    with respx.mock(base_url=BASE) as router:
+        route = router.get("/v1/download/trades").mock(
+            return_value=httpx.Response(200, content=parquet_bytes([fill()]))
+        )
+        sgn.load_trades(client, instrument, "2026-11-01T12:00:00Z", limit=10)
+    query = parse_qs(urlparse(str(route.calls[0].request.url)).query)
+    assert query["start"] == ["2026-11-01T12:00:00+00:00"] and "end" not in query
 
 
 def test_load_trades_narrows_to_the_token(client: Any, instrument: Any) -> None:

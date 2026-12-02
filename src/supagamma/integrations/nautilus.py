@@ -88,7 +88,7 @@ from typing import (
 )
 
 from .._errors import MissingDependencyError, NoDataInRangeError, ResponseShapeError
-from ..replay import BookState, _parse_iso, _parse_time, parse_row
+from ..replay import BookState, _is_token_id, _parse_iso, _parse_time, parse_row
 
 if TYPE_CHECKING:  # pragma: no cover
     from .._client import SupaGamma
@@ -167,11 +167,18 @@ class ConversionStats:
     #: ``price_change`` entries dropped after a ``tick_size_change``, until the
     #: venue's next ``book`` frame (what the live adapter does).
     changes_after_tick_change: int = 0
+    #: ``price_change`` entries dropped after a recorder reconnect (``gap_marker``),
+    #: until this token's next ``book`` frame: changes during the outage were not
+    #: captured, so the book is unknown until it is re-anchored.
+    changes_after_gap: int = 0
+    #: Non-zero book sizes that round to zero at the instrument's size precision.
+    #: The update (or snapshot level) is skipped, never turned into a DELETE.
+    size_underflow: int = 0
+    #: Tape rows with no ``recv_ts``, skipped.
+    missing_recv_ts: int = 0
     #: ``tick_size_change`` frames for this token.
     tick_size_changes: int = 0
-    #: Recorder reconnect markers (``gap_marker``) in the window. A reconnect is
-    #: followed by fresh ``book`` frames, which reset the book; changes between
-    #: the drop and that snapshot were not captured.
+    #: Recorder reconnect markers (``gap_marker``) in the window.
     gap_markers: int = 0
     #: Trade ticks produced.
     trades: int = 0
@@ -303,8 +310,8 @@ def binary_option(
         expiration_ns=expiration_ns,
         ts_event=ts_init,
         ts_init=ts_init,
-        maker_fee=Decimal(str(maker_fee)),
-        taker_fee=Decimal(str(taker_fee)),
+        maker_fee=_check_fee(maker_fee, "maker_fee"),
+        taker_fee=_check_fee(taker_fee, "taker_fee"),
         outcome=outcome.strip(),
         description=description,
     )
@@ -314,7 +321,7 @@ def token_id_of(instrument: Any) -> str:
     """The outcome token id inside a Polymarket instrument id (``{condition}-{token}``)."""
     symbol = str(instrument.id.symbol.value)
     parts = symbol.split("-")
-    if len(parts) != 2 or not parts[1].isdigit():
+    if len(parts) != 2 or not _is_token_id(parts[1]):
         raise ValueError(
             "the instrument id is not a Polymarket '{condition_id}-{token_id}' id; "
             "pass token_id= explicitly."
@@ -360,7 +367,7 @@ def deltas_from_snapshots(
         for side, raw_levels in ((nt.OrderSide.BUY, book.bids), (nt.OrderSide.SELL, book.asks)):
             for price, size in raw_levels:
                 levels.append((side, price, size))
-        out.extend(_snapshot_batch(nt, instrument, levels, ts, ts))
+        out.extend(_snapshot_batch(nt, instrument, levels, ts, ts, stats))
         stats.snapshots += 1
     return out
 
@@ -371,14 +378,21 @@ def _snapshot_batch(
     levels: Sequence[Tuple[Any, Any, Any]],
     ts_event: int,
     ts_init: int,
+    stats: ConversionStats,
 ) -> List[Any]:
-    """CLEAR + ADDs, all ``F_SNAPSHOT``, ``F_LAST`` on the last. Zero sizes are skipped."""
+    """CLEAR + ADDs, all ``F_SNAPSHOT``, ``F_LAST`` on the last.
+
+    Zero sizes are skipped; a non-zero size that rounds to zero is skipped and
+    counted as ``size_underflow``.
+    """
     snap = int(nt.RecordFlag.F_SNAPSHOT)
     last = int(nt.RecordFlag.F_LAST)
     orders = []
     for side, price, size in levels:
         qty = _size(instrument, size)
         if qty is None:
+            if _float(size, "size") > 0:
+                stats.size_underflow += 1
             continue
         orders.append(nt.BookOrder(side, _book_price(instrument, price), qty, 0))
     batch = [
@@ -425,8 +439,12 @@ def deltas_from_tape(
       ``stats``): applying them to an empty book would invent a book.
     - ``tick_size_change``: checked against the instrument's precision; then,
       as the live adapter does, changes are dropped until the next ``book``.
-    - ``gap_marker`` (a recorder reconnect): counted. The reconnect's fresh
-      ``book`` frames reset the book.
+    - ``gap_marker`` (a recorder reconnect): changes are dropped until the
+      token's next ``book``, because changes during the outage were not
+      captured. The marker names a shard, not tokens, so every token is held.
+    - A non-zero size too small for the instrument's size precision is skipped
+      and counted (``size_underflow``), never turned into a ``DELETE``.
+    - Rows without ``recv_ts`` are skipped and counted (``missing_recv_ts``).
 
     So start the window a little before the moment you care about, to catch a
     ``book`` frame. The venue sends one on subscription and after trades.
@@ -441,26 +459,32 @@ def deltas_from_tape(
         stats.records += 1
         frame = record.get("frame")
         if isinstance(frame, str):
-            if token not in frame:
-                if "gap_marker" in frame:
-                    stats.gap_markers += 1
+            if token not in frame and "gap_marker" not in frame:
                 continue
             msg = _load_frame(frame)
         elif isinstance(frame, Mapping):
             msg = dict(frame)
         else:
             raise ResponseShapeError("a tape row carried no frame")
-        if msg.get("event") == "gap_marker":
-            stats.gap_markers += 1
+        recv_ms = _recv_ms(record.get("recv_ts"))
+        if recv_ms is None:
+            stats.missing_recv_ts += 1
             continue
-        picked.append((_recv_ms(record.get("recv_ts")), index, msg))
+        picked.append((recv_ms, index, msg))
     picked.sort(key=lambda item: (item[0], item[1]))
 
     out: List[Any] = []
     have_book = False
-    awaiting_book = False
+    # Why changes are on hold until the next ``book``: "tick", "gap" or None.
+    awaiting: Optional[str] = None
     last = int(nt.RecordFlag.F_LAST)
     for recv_ms, _, msg in picked:
+        if msg.get("event") == "gap_marker":
+            # The marker names a shard, not tokens, so assume ours was on it.
+            stats.gap_markers += 1
+            if have_book and awaiting is None:
+                awaiting = "gap"
+            continue
         ts_init = recv_ms * _NS_PER_MS
         ts_event = _frame_ts(msg, ts_init)
         kind = msg.get("event_type")
@@ -471,9 +495,9 @@ def deltas_from_tape(
             for side, key in ((nt.OrderSide.BUY, "bids"), (nt.OrderSide.SELL, "asks")):
                 for level in _frame_levels(msg.get(key), key):
                     levels.append((side, level[0], level[1]))
-            out.extend(_snapshot_batch(nt, instrument, levels, ts_event, ts_init))
+            out.extend(_snapshot_batch(nt, instrument, levels, ts_event, ts_init, stats))
             stats.snapshots += 1
-            have_book, awaiting_book = True, False
+            have_book, awaiting = True, None
         elif kind == "price_change":
             entries = _changes_for(msg, token)
             if not entries:
@@ -481,19 +505,27 @@ def deltas_from_tape(
             if not have_book:
                 stats.changes_before_snapshot += len(entries)
                 continue
-            if awaiting_book:
+            if awaiting == "tick":
                 stats.changes_after_tick_change += len(entries)
+                continue
+            if awaiting == "gap":
+                stats.changes_after_gap += len(entries)
                 continue
             batch = []
             for entry in entries:
                 side = _order_side(nt, entry.get("side"))
-                qty = _size(instrument, entry.get("size"))
                 price = _book_price(instrument, entry.get("price"))
-                if qty is None:
+                if _float(entry.get("size"), "size") == 0:
                     action = nt.BookAction.DELETE
                     qty = nt.Quantity(0, instrument.size_precision)
                 else:
-                    action = nt.BookAction.UPDATE
+                    rounded = _size(instrument, entry.get("size"))
+                    if rounded is None:
+                        # Too small for the instrument's size precision. Not a removal:
+                        # skip it (the level keeps its last size) and count it.
+                        stats.size_underflow += 1
+                        continue
+                    action, qty = nt.BookAction.UPDATE, rounded
                 batch.append((action, nt.BookOrder(side, price, qty, 0)))
             for i, (action, order) in enumerate(batch):
                 flags = last if i == len(batch) - 1 else 0
@@ -506,7 +538,7 @@ def deltas_from_tape(
                 continue
             stats.tick_size_changes += 1
             _check_tick(nt, instrument, msg.get("new_tick_size"))
-            awaiting_book = True
+            awaiting = "tick"
     return out
 
 
@@ -594,8 +626,12 @@ def trades_from_fills(
         ts = _to_ns(_row_time(row.get("timestamp")))
         raw_id = str(row.get("trade_id") or row.get("id") or "")
         if not raw_id:
+            # Without a log index a transaction's fills are told apart by row position.
             tx, log = row.get("transaction_hash"), row.get("log_index")
-            raw_id = f"{tx}-{log}" if tx is not None else f"{ts}-{index}"
+            if tx is not None and log is not None:
+                raw_id = f"{tx}-{log}"
+            else:
+                raw_id = f"{tx}-{ts}-row{index}"
         tick = nt.TradeTick(
             instrument.id,
             price,
@@ -652,7 +688,11 @@ def trades_from_tape(
             raise ResponseShapeError("a tape row carried no frame")
         if msg.get("event_type") != "last_trade_price" or str(msg.get("asset_id")) != token:
             continue
-        picked.append((_recv_ms(record.get("recv_ts")), index, msg))
+        recv_ms = _recv_ms(record.get("recv_ts"))
+        if recv_ms is None:
+            stats.missing_recv_ts += 1
+            continue
+        picked.append((recv_ms, index, msg))
     picked.sort(key=lambda item: (item[0], item[1]))
 
     seen: Dict[str, int] = {}
@@ -705,12 +745,21 @@ def read_tape(
         pq = _require_pyarrow()
         import io
 
+        import pyarrow.compute as pc
+
         handle = pq.ParquetFile(io.BytesIO(data) if data is not None else str(path))
         try:
             for batch in handle.iter_batches(columns=["recv_ts", "frame"]):
-                for row in batch.to_pylist():
-                    if _keep_row(row, token_id):
-                        yield row
+                if token_id is not None:
+                    # Filter in Arrow, before any row becomes a Python object. A null
+                    # frame is kept, so the converter reports it.
+                    frames = batch.column("frame")
+                    keep = pc.or_(
+                        pc.match_substring(frames, token_id),
+                        pc.match_substring(frames, "gap_marker"),
+                    )
+                    batch = batch.filter(pc.fill_null(keep, True))
+                yield from batch.to_pylist()
         finally:
             handle.close()  # so a temporary download can be deleted on Windows
         return
@@ -790,8 +839,8 @@ def load_book_snapshots(
 def load_book_deltas(
     client: SupaGamma,
     instrument: Any,
-    start: datetime,
-    end: datetime,
+    start: Union[datetime, str],
+    end: Union[datetime, str],
     *,
     token_id: Optional[str] = None,
     limit: int = MAX_TAPE_LIMIT,
@@ -811,14 +860,14 @@ def load_book_deltas(
     the first ``limit`` rows) and raises :class:`TruncationWarning`.
     """
     _nt()
-    _require_pyarrow()
     token = _check_token(token_id) if token_id is not None else token_id_of(instrument)
     start_dt, end_dt = _window(start, end)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_TAPE_LIMIT:
         raise ValueError(f"limit must be an integer between 1 and {MAX_TAPE_LIMIT:,}.")
+    pq = _require_pyarrow()
     with _target_file(save_to) as target:
         try:
-            client.download.raw(
+            saved = client.download.raw(
                 "polymarket_l2_deltas",
                 start_dt,
                 end_dt,
@@ -828,12 +877,14 @@ def load_book_deltas(
             )
         except NoDataInRangeError:
             return []
-        rows = 0
-        records: List[Dict[str, Any]] = []
-        for row in read_tape(target):
-            rows += 1
-            if _keep_row(row, token):
-                records.append(row)
+        # `save_to` may be a directory: the file is wherever the download says.
+        tape_path = Path(saved.path)
+        handle = pq.ParquetFile(str(tape_path))
+        try:
+            rows = int(handle.metadata.num_rows)
+        finally:
+            handle.close()
+        records = list(read_tape(tape_path, token_id=token))
         if rows >= limit:
             warnings.warn(
                 f"the tape download returned {rows:,} rows, the limit: it is probably "
@@ -850,8 +901,8 @@ def load_book_deltas(
 def load_trades(
     client: SupaGamma,
     instrument: Any,
-    start: Optional[datetime] = None,
-    end: Optional[datetime] = None,
+    start: Optional[Union[datetime, str]] = None,
+    end: Optional[Union[datetime, str]] = None,
     *,
     token_id: Optional[str] = None,
     limit: int = 100_000,
@@ -869,11 +920,15 @@ def load_trades(
     _nt()
     _require_pyarrow()
     token = _check_token(token_id) if token_id is not None else token_id_of(instrument)
-    if start is not None and end is not None:
-        start, end = _window(start, end)
+    start_dt = _parse_time(start, "start") if start is not None else None
+    end_dt = _parse_time(end, "end") if end is not None else None
+    if start_dt is not None and end_dt is not None and start_dt >= end_dt:
+        raise ValueError("start must be before end.")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1_000_000:
+        raise ValueError("limit must be an integer between 1 and 1,000,000.")
     try:
         result = client.download.trades(
-            market_id=token, start=start, end=end, format="parquet", limit=limit
+            market_id=token, start=start_dt, end=end_dt, format="parquet", limit=limit
         )
     except NoDataInRangeError:
         return []
@@ -903,8 +958,13 @@ def write_catalog(
     ``catalog`` is a ``ParquetDataCatalog`` or a directory path (created if
     needed). Each list (deltas, trades, ...) is sorted by ``ts_init`` (stable,
     so a batch keeps its order) and written in one call; empty lists are
-    skipped. Writing the same instrument and window again replaces those files.
-    Returns the catalog, ready for ``BacktestNode`` / ``catalog.query``.
+    skipped. Returns the catalog, ready for ``BacktestNode`` / ``catalog.query``.
+
+    Nothing is overwritten. In NautilusTrader 1.231 a list whose first-to-last
+    ``ts_init`` matches a file already in the catalog is skipped (the old file
+    stays; Nautilus prints a line), and one overlapping an existing file's
+    interval raises ``ValueError``. To rewrite a window, delete that
+    instrument's data directory under the catalog first.
     """
     _nt()
     try:
@@ -973,9 +1033,12 @@ def _row_time(value: Any) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _recv_ms(value: Any) -> int:
+def _recv_ms(value: Any) -> Optional[int]:
+    """A row's receive time in epoch ms; None when the row has none."""
+    if value is None:
+        return None
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ResponseShapeError("a tape row carried no recv_ts")
+        raise ResponseShapeError("a tape row carried an unreadable recv_ts")
     try:
         ms = int(value)
     except ValueError:
@@ -1069,8 +1132,10 @@ def _size(instrument: Any, raw: Any) -> Optional[Any]:
     value = _float(raw, "size")
     if value < 0:
         raise ResponseShapeError("a row carried a negative size")
-    qty = instrument.make_qty(value)
-    return qty if qty.as_double() > 0 else None
+    # Checked first: Nautilus refuses to build a quantity that rounds to zero.
+    if round(value, instrument.size_precision) <= 0:
+        return None
+    return instrument.make_qty(value)
 
 
 def _order_side(nt: SimpleNamespace, raw: Any) -> Any:
@@ -1087,7 +1152,8 @@ def _digest(text: str) -> str:
 
 
 def _check_token(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip().isdigit() or len(value.strip()) > 80:
+    # The same rule the orderbook route enforces: 1-80 ASCII digits.
+    if not isinstance(value, str) or not _is_token_id(value.strip()):
         raise ValueError("token_id must be an outcome token id (decimal digits).")
     return value.strip()
 
@@ -1113,4 +1179,17 @@ def _check_increment(value: Any, name: str) -> str:
         raise ValueError(f"{name} must be a positive decimal string, e.g. '0.01'.") from None
     if not number.is_finite() or number <= 0:
         raise ValueError(f"{name} must be a positive decimal string, e.g. '0.01'.")
-    return str(value)
+    # Plain notation, so '1E-3' reaches Price/Quantity.from_str as '0.001'.
+    return format(number, "f")
+
+
+def _check_fee(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (Decimal, str, int, float)):
+        raise ValueError(f"{name} must be a decimal fee rate, e.g. '0.02'.")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"{name} must be a decimal fee rate, e.g. '0.02'.") from None
+    if not number.is_finite():
+        raise ValueError(f"{name} must be a decimal fee rate, e.g. '0.02'.")
+    return number

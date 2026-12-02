@@ -254,6 +254,11 @@ adapter, so a backtest sees what a live strategy would):
 - After a `tick_size_change`, changes are dropped until the next `book`, as the
   live adapter does. A tick finer than the instrument's precision raises
   `ValueError`: rebuild the instrument with the finer `price_increment`.
+- After a recorder reconnect (`gap_marker`), changes are also dropped until the
+  token's next `book`, since changes during the outage were not captured.
+- A non-zero size too small for the instrument's size precision is skipped and
+  counted (`size_underflow`); it never becomes a `DELETE`. Tape rows without a
+  `recv_ts` are skipped and counted.
 - `ts_event` is the venue's timestamp; `ts_init` is SupaGamma's receive time
   (`recv_ts`) where known. Both in nanoseconds. `sequence` is 0, because
   Polymarket publishes none.
@@ -266,7 +271,8 @@ adapter, so a backtest sees what a live strategy would):
   id, because Nautilus caps trade ids at 36 characters.
 
 Pass a `ConversionStats()` as `stats=` to see what was converted and skipped
-(snapshots, changes, changes before the first snapshot, reconnect gaps, dust).
+(snapshots, changes, changes held after a tick change or a reconnect, size
+underflow, dust).
 
 ## Big pulls: stream to disk, or export
 
