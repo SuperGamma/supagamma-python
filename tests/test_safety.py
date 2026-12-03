@@ -81,6 +81,26 @@ def test_raw_and_bulk_are_never_retried():
     assert download.build_bulk()[3] is NEVER
 
 
+def test_raw_extended_is_sent_only_when_asked_for():
+    # Opt-in normalized columns: a default request is unchanged on the wire.
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    kw = {"data_type": "polymarket_l2_deltas", "start": now, "end": now, "shape": "normalized"}
+    assert "extended" not in download.build_raw(**kw)[2]
+    assert download.build_raw(**kw, extended=True)[2]["extended"] is True
+
+    item = download.BulkItem(kind="raw", data_type="polymarket_l2_deltas", shape="normalized")
+    assert "extended" not in item.to_payload()
+    item.extended = True
+    assert item.to_payload()["extended"] is True
+    # Only raw items carry the raw-tape options.
+    assert (
+        "extended"
+        not in download.BulkItem(kind="trades", market_id="1", extended=True).to_payload()
+    )
+
+
 def test_order_creation_is_never_retried():
     assert orders.build_create()[3] is NEVER
 

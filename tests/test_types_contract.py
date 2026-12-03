@@ -191,6 +191,15 @@ BUILDERS = [
     download.build_raw(
         data_type="polymarket_l2_deltas", start=START, end=END, format="json", shape="raw", limit=10
     ),
+    download.build_raw(
+        data_type="polymarket_l2_deltas",
+        start=START,
+        end=END,
+        format="json",
+        shape="normalized",
+        extended=True,
+        limit=10,
+    ),
     download.build_raw_datasets(),
     download.build_raw_estimate(data_type="polymarket_l2_deltas", start=START, end=END, limit=10),
     exports.build_create(),
