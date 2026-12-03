@@ -846,6 +846,7 @@ def load_book_deltas(
     limit: int = MAX_TAPE_LIMIT,
     save_to: Optional[Union[str, os.PathLike[str]]] = None,
     stats: Optional[ConversionStats] = None,
+    raise_on_truncation: bool = False,
 ) -> List[Any]:
     """Download the venue-wide delta tape for ``[start, end]`` and convert one token. **Metered.**
 
@@ -857,7 +858,8 @@ def load_book_deltas(
     other tokens with :func:`read_tape` + :func:`deltas_from_tape` at no cost.
 
     A response of exactly ``limit`` rows is probably cut short (the server keeps
-    the first ``limit`` rows) and raises :class:`TruncationWarning`.
+    the first ``limit`` rows) and raises :class:`TruncationWarning`: as a warning,
+    or as an exception with ``raise_on_truncation=True``.
     """
     _nt()
     token = _check_token(token_id) if token_id is not None else token_id_of(instrument)
@@ -886,12 +888,13 @@ def load_book_deltas(
             handle.close()
         records = list(read_tape(tape_path, token_id=token))
         if rows >= limit:
-            warnings.warn(
+            message = (
                 f"the tape download returned {rows:,} rows, the limit: it is probably "
-                "cut short, and events after the cut are missing. Split the window.",
-                TruncationWarning,
-                stacklevel=2,
+                "cut short, and events after the cut are missing. Split the window."
             )
+            if raise_on_truncation:
+                raise TruncationWarning(message)
+            warnings.warn(message, TruncationWarning, stacklevel=2)
     local = stats if stats is not None else ConversionStats()
     deltas = deltas_from_tape(records, instrument, token_id=token, stats=local)
     local.records += rows - len(records)
@@ -908,6 +911,7 @@ def load_trades(
     limit: int = 100_000,
     include_taker_fills: bool = False,
     stats: Optional[ConversionStats] = None,
+    raise_on_truncation: bool = False,
 ) -> List[Any]:
     """Fetch one token's on-chain fills and convert them to ``TradeTick``. **Metered.**
 
@@ -915,6 +919,8 @@ def load_trades(
     route narrows to that outcome. Returns ``[]`` when the window holds no fill.
     ``limit`` caps the rows (the server allows up to 1,000,000); the SDK's usual
     :class:`~supagamma.resources.download.CostWarning` fires when the cap's metered size is large.
+    A response of ``limit`` rows raises :class:`TruncationWarning` (an exception
+    with ``raise_on_truncation=True``).
     See :func:`trades_from_fills` for the mapping.
     """
     _nt()
@@ -934,12 +940,13 @@ def load_trades(
         return []
     rows = _read_rows(result.content)
     if len(rows) >= limit:
-        warnings.warn(
+        message = (
             f"the trades download returned {len(rows):,} rows, the limit: it is "
-            "probably cut short. Narrow the window or raise limit.",
-            TruncationWarning,
-            stacklevel=2,
+            "probably cut short. Narrow the window or raise limit."
         )
+        if raise_on_truncation:
+            raise TruncationWarning(message)
+        warnings.warn(message, TruncationWarning, stacklevel=2)
     return trades_from_fills(
         rows, instrument, token_id=token, include_taker_fills=include_taker_fills, stats=stats
     )

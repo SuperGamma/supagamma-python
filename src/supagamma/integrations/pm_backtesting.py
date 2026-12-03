@@ -41,7 +41,10 @@ Then register the adapter once, before building the experiment::
   server). Each snapshot is one ``OrderBookDeltas`` batch (``CLEAR`` + ``ADD``\\ s).
 - ``book:tape``: every ``book`` and ``price_change`` frame the venue sent, since
   2026-06-13, for the ~2,000 tokens the recorder follows. **The tape is served
-  venue-wide** (several GB a day, all metered): keep windows to hours.
+  venue-wide** (several GB a day, all metered): keep windows to hours. The
+  adapter downloads each distinct window once and reuses the file for every
+  other replay with the same window (a temporary file, removed with the adapter),
+  so give replays that share a period the same start and end.
 - ``trades:fills`` (default): every on-chain fill as a ``TradeTick``.
   ``trades:none`` replays the book alone.
 
@@ -62,9 +65,16 @@ Polymarket request is made::
         },
     )
 
+On this path ``token_index`` is ignored (``token_id`` already names the outcome)
+and the realized outcome is unknown, so the backtester cannot settle the position
+at resolution. ``price_increment`` defaults to ``"0.01"``; a book price off that
+grid raises, so set it to the finest tick the market used in the window.
+
 A replay with no data in its window is skipped (``None``), as the built-in
 vendors do. Every other failure (a bad key, a plan that does not cover the
-window, a quota) raises: a backtest should not quietly run on fewer markets.
+window, a quota, a download cut at its row limit) raises: a backtest should not
+quietly run on fewer markets or partial data. Fills are fetched up to the
+server's 1,000,000-row cap per replay.
 
 Times without a timezone are read as UTC, the backtester's convention.
 
@@ -84,10 +94,14 @@ import contextlib
 import contextvars
 import heapq
 import logging
+import tempfile
+import threading
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .._errors import MissingDependencyError
 from ..replay import _parse_iso
@@ -113,6 +127,8 @@ VENDOR = "supagamma"
 DEFAULT_SOURCES: Tuple[str, ...] = ("book:snapshots", "trades:fills")
 
 _BOOK_CHOICES = ("snapshots", "tape")
+#: The server's cap on rows per trades download.
+_MAX_FILL_ROWS = 1_000_000
 _TRADE_CHOICES = ("fills", "none")
 _INSTALL_HINT = (
     "the prediction-market-backtesting integration runs inside that project's "
@@ -375,6 +391,11 @@ def _adapter_class() -> type:
 
         def __init__(self, client: Optional[SupaGamma] = None) -> None:
             self._client = client
+            self._lock = threading.Lock()
+            # book:tape downloads, one per distinct window, shared across replays.
+            self._tapes: Dict[Tuple[int, int], Path] = {}
+            self._tape_locks: Dict[Tuple[int, int], threading.Lock] = {}
+            self._tape_dir: Optional[str] = None
 
         @property
         def key(self) -> Any:
@@ -406,11 +427,48 @@ def _adapter_class() -> type:
             return pm.BookReplay(**fields)
 
         def client(self) -> SupaGamma:
-            if self._client is None:
-                from .._client import SupaGamma
+            with self._lock:  # loads run in worker threads
+                if self._client is None:
+                    from .._client import SupaGamma
 
-                self._client = SupaGamma()  # SUPAGAMMA_API_KEY
-            return self._client
+                    self._client = SupaGamma()  # SUPAGAMMA_API_KEY
+                return self._client
+
+        def _tape_deltas(
+            self, client: Any, instrument: Any, token: str, start: datetime, end: datetime
+        ) -> List[Any]:
+            """One venue-wide download per window; other tokens are read from the file."""
+            key = (_ns(start), _ns(end))
+            with self._lock:
+                key_lock = self._tape_locks.setdefault(key, threading.Lock())
+                if self._tape_dir is None:
+                    tmp = tempfile.TemporaryDirectory(prefix="supagamma-tapes-")
+                    weakref.finalize(self, tmp.cleanup)
+                    self._tape_dir = tmp.name
+                tape_dir = self._tape_dir
+            with key_lock:
+                path = self._tapes.get(key)
+                if path is not None:
+                    records = list(sgn.read_tape(path, token_id=token))
+                    return sgn.deltas_from_tape(records, instrument, token_id=token)
+                target = Path(tape_dir) / f"tape-{key[0]}-{key[1]}.parquet"
+                try:
+                    deltas = sgn.load_book_deltas(
+                        client,
+                        instrument,
+                        start,
+                        end,
+                        token_id=token,
+                        save_to=target,
+                        raise_on_truncation=True,
+                    )
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        target.unlink()
+                    raise
+                if target.exists():  # nothing is saved for an empty window
+                    self._tapes[key] = target
+                return deltas
 
         async def _instrument(self, replay: Any) -> Tuple[Any, str, Optional[float]]:
             """(instrument, token id, realized outcome or None)."""
@@ -449,10 +507,12 @@ def _adapter_class() -> type:
             token: str,
             start: datetime,
             end: datetime,
-        ) -> Tuple[List[Any], List[Any]]:
+            min_price_range: float,
+        ) -> Tuple[List[Any], List[Any], Tuple[float, ...]]:
+            """Download and convert, off the event loop: (book batches, trades, mids)."""
             client = self.client()
             if selection.book == "tape":
-                deltas = sgn.load_book_deltas(client, instrument, start, end, token_id=token)
+                deltas = self._tape_deltas(client, instrument, token, start, end)
             else:
                 # The orderbook route accepts an outcome token as market_id.
                 deltas = sgn.load_book_snapshots(
@@ -460,17 +520,32 @@ def _adapter_class() -> type:
                 )
             trades: List[Any] = []
             if selection.trades == "fills":
-                trades = sgn.load_trades(client, instrument, start, end, token_id=token)
-            return deltas, trades
+                trades = sgn.load_trades(
+                    client,
+                    instrument,
+                    start,
+                    end,
+                    token_id=token,
+                    limit=_MAX_FILL_ROWS,
+                    raise_on_truncation=True,
+                )
+            books = _batch(deltas)
+            prices = _midpoints(instrument, books) if min_price_range > 0.0 else ()
+            return books, trades, prices
 
         async def load_replay(self, replay: Any, *, request: Any) -> Any:
             selection = _current_selection()
             start, end = _window(replay, request)
             instrument, token, realized = await self._instrument(replay)
-            deltas, trades = await asyncio.to_thread(
-                self._fetch, selection, instrument, token, start, end
+            books, trades, prices = await asyncio.to_thread(
+                self._fetch,
+                selection,
+                instrument,
+                token,
+                start,
+                end,
+                float(request.min_price_range),
             )
-            books = _batch(deltas)
             label = str(replay.market_slug)
             if not books and not trades:
                 _log.warning("Skip %s: SupaGamma returned no data in the window", label)
@@ -483,14 +558,12 @@ def _adapter_class() -> type:
                     int(request.min_record_count),
                 )
                 return None
-            prices: Tuple[float, ...] = ()
             if float(request.min_price_range) > 0.0:
-                prices = _midpoints(instrument, books)
                 spread = (max(prices) - min(prices)) if prices else 0.0
                 if spread < float(request.min_price_range):
                     _log.warning("Skip %s: price range %.3f too small", label, spread)
                     return None
-            records = _merge(books, trades)
+            records = await asyncio.to_thread(_merge, books, trades)
             stamps = [int(r.ts_init) for r in records]
             return pm.LoadedReplay(
                 replay=replay,

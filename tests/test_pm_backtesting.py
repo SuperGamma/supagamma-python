@@ -222,6 +222,67 @@ async def test_tape_and_no_trades(
     loaded = await go()
     assert [c[0] for c in calls] == ["tape"]
     assert len(loaded.records) == 1
+    assert calls[0][2]["raise_on_truncation"] is True
+
+
+async def test_tape_is_downloaded_once_per_window(
+    backtester: Any, fake_nautilus: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: List[Any] = []
+    read_back: List[str] = []
+
+    def download(*args: Any, save_to: Any, **kwargs: Any) -> List[Any]:
+        downloads.append(save_to)
+        save_to.write_bytes(b"tape")
+        return [delta(1, last=True)]
+
+    monkeypatch.setattr(pmb.sgn, "load_book_deltas", download)
+    monkeypatch.setattr(
+        pmb.sgn, "read_tape", lambda path, token_id: read_back.append(token_id) or []
+    )
+    monkeypatch.setattr(
+        pmb.sgn, "deltas_from_tape", lambda rows, instrument, token_id: [delta(2, last=True)]
+    )
+    monkeypatch.setattr(pmb.sgn, "token_id_of", lambda instrument: TOKEN)
+    adapter = pmb.create_adapter(object())  # type: ignore[arg-type]
+    with adapter.configure_sources(sources=("book:tape", "trades:none")):
+        first = await adapter.load_replay(REPLAY, request=ReplayLoadRequest())
+        second = await adapter.load_replay(REPLAY, request=ReplayLoadRequest())
+    assert len(downloads) == 1 and read_back == [TOKEN]
+    assert first.records[0].ts_init == 1 and second.records[0].ts_init == 2
+
+
+async def test_truncated_downloads_fail_the_replay(
+    backtester: Any, fake_nautilus: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = stub_loaders(monkeypatch, [delta(1, last=True)], [])
+
+    def cut(*args: Any, **kwargs: Any) -> Any:
+        calls.append(("trades", args, kwargs))
+        raise pmb.sgn.TruncationWarning("cut short")
+
+    monkeypatch.setattr(pmb.sgn, "load_trades", cut)
+    with pytest.raises(pmb.sgn.TruncationWarning):
+        await pmb.create_adapter(object()).load_replay(REPLAY, request=ReplayLoadRequest())
+    assert calls[-1][2]["limit"] == 1_000_000 and calls[-1][2]["raise_on_truncation"] is True
+
+
+def test_the_client_is_created_once_across_threads(
+    backtester: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import supagamma._client as client_module
+
+    made: List[Any] = []
+    monkeypatch.setattr(client_module, "SupaGamma", lambda: made.append(1) or object())
+    adapter = pmb.create_adapter()
+    threads = [threading.Thread(target=adapter.client) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(made) == 1
 
 
 async def test_metadata_ids_skip_polymarket(
