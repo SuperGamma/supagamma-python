@@ -459,8 +459,11 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
 
 ## Changes
 
-**Unreleased**
+**0.4.0**
 
+- `download.raw()`, `build_raw()` and `BulkItem` take `extended=True`: the
+  normalized Polymarket delta tape then also carries `hash`, `best_bid` and
+  `best_ask`. The default output is unchanged.
 - `supagamma.integrations.nautilus` (`pip install "supagamma[nautilus]"`, Python
   3.12+): Polymarket L2 snapshots, the delta tape and on-chain fills as
   NautilusTrader `OrderBookDelta` / `TradeTick` objects, a `BinaryOption` builder
