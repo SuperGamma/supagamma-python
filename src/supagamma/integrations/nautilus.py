@@ -893,6 +893,9 @@ def load_book_deltas(
                 "cut short, and events after the cut are missing. Split the window."
             )
             if raise_on_truncation:
+                # A kept file would look complete: remove it.
+                with contextlib.suppress(OSError):
+                    tape_path.unlink()
                 raise TruncationWarning(message)
             warnings.warn(message, TruncationWarning, stacklevel=2)
     local = stats if stats is not None else ConversionStats()

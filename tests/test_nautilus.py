@@ -594,7 +594,7 @@ def test_load_book_deltas_warns_on_a_full_page(client: Any, instrument: Any) -> 
             sgn.load_book_deltas(client, instrument, START, END, limit=4)
 
 
-def test_truncation_can_raise_instead(client: Any, instrument: Any) -> None:
+def test_truncation_can_raise_instead(client: Any, instrument: Any, tmp_path: Path) -> None:
     with respx.mock(base_url=BASE) as router:
         router.get("/v1/download/raw").mock(
             return_value=httpx.Response(200, content=parquet_bytes(tape()))
@@ -606,8 +606,15 @@ def test_truncation_can_raise_instead(client: Any, instrument: Any) -> None:
             warnings.simplefilter("ignore", sgn.TruncationWarning)  # must raise, not warn
             with pytest.raises(sgn.TruncationWarning, match="cut short"):
                 sgn.load_book_deltas(
-                    client, instrument, START, END, limit=4, raise_on_truncation=True
+                    client,
+                    instrument,
+                    START,
+                    END,
+                    limit=4,
+                    save_to=tmp_path / "tape.parquet",
+                    raise_on_truncation=True,
                 )
+            assert not (tmp_path / "tape.parquet").exists()  # a cut file is not kept
             with pytest.raises(sgn.TruncationWarning, match="cut short"):
                 sgn.load_trades(client, instrument, START, END, limit=1, raise_on_truncation=True)
 

@@ -264,7 +264,52 @@ async def test_truncated_downloads_fail_the_replay(
     monkeypatch.setattr(pmb.sgn, "load_trades", cut)
     with pytest.raises(pmb.sgn.TruncationWarning):
         await pmb.create_adapter(object()).load_replay(REPLAY, request=ReplayLoadRequest())
-    assert calls[-1][2]["limit"] == 1_000_000 and calls[-1][2]["raise_on_truncation"] is True
+    assert "limit" not in calls[-1][2] and calls[-1][2]["raise_on_truncation"] is True
+
+
+@pytest.mark.parametrize("outcome", ["cut", "empty"])
+async def test_a_failed_or_empty_tape_window_is_not_downloaded_again(
+    backtester: Any, fake_nautilus: None, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    downloads: List[Any] = []
+
+    def download(*args: Any, save_to: Any, **kwargs: Any) -> List[Any]:
+        downloads.append(save_to)
+        if outcome == "cut":
+            raise pmb.sgn.TruncationWarning("cut short")
+        return []  # an empty window saves nothing
+
+    stub_loaders(monkeypatch, [], [])
+    monkeypatch.setattr(pmb.sgn, "load_book_deltas", download)
+    adapter = pmb.create_adapter(object())  # type: ignore[arg-type]
+    with adapter.configure_sources(sources=("book:tape", "trades:none")):
+        for _ in range(3):
+            if outcome == "cut":
+                with pytest.raises(pmb.sgn.TruncationWarning):
+                    await adapter.load_replay(REPLAY, request=ReplayLoadRequest())
+            else:
+                assert await adapter.load_replay(REPLAY, request=ReplayLoadRequest()) is None
+    assert len(downloads) == 1
+
+
+async def test_a_tape_file_removed_meanwhile_is_downloaded_again(
+    backtester: Any, fake_nautilus: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: List[Any] = []
+
+    def download(*args: Any, save_to: Any, **kwargs: Any) -> List[Any]:
+        downloads.append(save_to)
+        save_to.write_bytes(b"tape")
+        return [delta(1, last=True)]
+
+    stub_loaders(monkeypatch, [], [])
+    monkeypatch.setattr(pmb.sgn, "load_book_deltas", download)
+    adapter = pmb.create_adapter(object())  # type: ignore[arg-type]
+    with adapter.configure_sources(sources=("book:tape", "trades:none")):
+        await adapter.load_replay(REPLAY, request=ReplayLoadRequest())
+        downloads[0].unlink()
+        await adapter.load_replay(REPLAY, request=ReplayLoadRequest())
+    assert len(downloads) == 2
 
 
 def test_the_client_is_created_once_across_threads(

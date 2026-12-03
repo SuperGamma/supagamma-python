@@ -73,8 +73,9 @@ grid raises, so set it to the finest tick the market used in the window.
 A replay with no data in its window is skipped (``None``), as the built-in
 vendors do. Every other failure (a bad key, a plan that does not cover the
 window, a quota, a download cut at its row limit) raises: a backtest should not
-quietly run on fewer markets or partial data. Fills are fetched up to the
-server's 1,000,000-row cap per replay.
+quietly run on fewer markets or partial data. A replay is cut at 100,000 fills
+and a tape window at 2,000,000 rows (about five busy hours): narrow the window
+if either raises ``TruncationWarning``.
 
 Times without a timezone are read as UTC, the backtester's convention.
 
@@ -101,7 +102,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from .._errors import MissingDependencyError
 from ..replay import _parse_iso
@@ -127,8 +139,6 @@ VENDOR = "supagamma"
 DEFAULT_SOURCES: Tuple[str, ...] = ("book:snapshots", "trades:fills")
 
 _BOOK_CHOICES = ("snapshots", "tape")
-#: The server's cap on rows per trades download.
-_MAX_FILL_ROWS = 1_000_000
 _TRADE_CHOICES = ("fills", "none")
 _INSTALL_HINT = (
     "the prediction-market-backtesting integration runs inside that project's "
@@ -393,7 +403,9 @@ def _adapter_class() -> type:
             self._client = client
             self._lock = threading.Lock()
             # book:tape downloads, one per distinct window, shared across replays.
-            self._tapes: Dict[Tuple[int, int], Path] = {}
+            # A window's entry is its file, None for an empty window, or the error
+            # its download raised (re-raised, so a cut tape is paid for only once).
+            self._tapes: Dict[Tuple[int, int], Union[Path, None, BaseException]] = {}
             self._tape_locks: Dict[Tuple[int, int], threading.Lock] = {}
             self._tape_dir: Optional[str] = None
 
@@ -447,10 +459,16 @@ def _adapter_class() -> type:
                     self._tape_dir = tmp.name
                 tape_dir = self._tape_dir
             with key_lock:
-                path = self._tapes.get(key)
-                if path is not None:
-                    records = list(sgn.read_tape(path, token_id=token))
-                    return sgn.deltas_from_tape(records, instrument, token_id=token)
+                if key in self._tapes:
+                    cached = self._tapes[key]
+                    if cached is None:
+                        return []
+                    if isinstance(cached, BaseException):
+                        raise cached
+                    if cached.exists():
+                        records = list(sgn.read_tape(cached, token_id=token))
+                        return sgn.deltas_from_tape(records, instrument, token_id=token)
+                    del self._tapes[key]  # removed from disk meanwhile: download again
                 target = Path(tape_dir) / f"tape-{key[0]}-{key[1]}.parquet"
                 try:
                     deltas = sgn.load_book_deltas(
@@ -462,12 +480,15 @@ def _adapter_class() -> type:
                         save_to=target,
                         raise_on_truncation=True,
                     )
+                except sgn.TruncationWarning as exc:
+                    self._tapes[key] = exc
+                    raise
                 except BaseException:
                     with contextlib.suppress(OSError):
                         target.unlink()
                     raise
-                if target.exists():  # nothing is saved for an empty window
-                    self._tapes[key] = target
+                # Nothing is saved for an empty window.
+                self._tapes[key] = target if target.exists() else None
                 return deltas
 
         async def _instrument(self, replay: Any) -> Tuple[Any, str, Optional[float]]:
@@ -507,6 +528,7 @@ def _adapter_class() -> type:
             token: str,
             start: datetime,
             end: datetime,
+            min_record_count: int,
             min_price_range: float,
         ) -> Tuple[List[Any], List[Any], Tuple[float, ...]]:
             """Download and convert, off the event loop: (book batches, trades, mids)."""
@@ -526,11 +548,11 @@ def _adapter_class() -> type:
                     start,
                     end,
                     token_id=token,
-                    limit=_MAX_FILL_ROWS,
                     raise_on_truncation=True,
                 )
             books = _batch(deltas)
-            prices = _midpoints(instrument, books) if min_price_range > 0.0 else ()
+            wanted = min_price_range > 0.0 and len(books) >= min_record_count
+            prices = _midpoints(instrument, books) if wanted else ()
             return books, trades, prices
 
         async def load_replay(self, replay: Any, *, request: Any) -> Any:
@@ -544,6 +566,7 @@ def _adapter_class() -> type:
                 token,
                 start,
                 end,
+                int(request.min_record_count),
                 float(request.min_price_range),
             )
             label = str(replay.market_slug)
