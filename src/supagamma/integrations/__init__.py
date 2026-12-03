@@ -5,4 +5,7 @@ Each integration lives in its own module and imports its framework lazily, so
 
 - :mod:`supagamma.integrations.nautilus`: NautilusTrader order-book deltas,
   trade ticks and a Parquet data catalog (``pip install "supagamma[nautilus]"``).
+- :mod:`supagamma.integrations.pm_backtesting`: a replay data vendor for
+  evan-kolberg/prediction-market-backtesting (installed into that project's
+  environment, which brings NautilusTrader).
 """

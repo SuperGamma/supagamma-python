@@ -274,6 +274,49 @@ Pass a `ConversionStats()` as `stats=` to see what was converted and skipped
 (snapshots, changes, changes held after a tick change or a reconnect, size
 underflow, dust).
 
+### prediction-market-backtesting
+
+[evan-kolberg/prediction-market-backtesting](https://github.com/evan-kolberg/prediction-market-backtesting)
+runs NautilusTrader backtests over prediction markets and picks each replay's data
+with a `(platform, data_type, vendor)` key. `supagamma.integrations.pm_backtesting`
+registers one more vendor, `supagamma`, so its `BookReplay` experiments can run on
+SupaGamma's Polymarket books and fills. Install the SDK into that project's own
+environment (it already has NautilusTrader) and register once:
+
+```bash
+uv pip install supagamma pyarrow       # inside the backtester's checkout
+export SUPAGAMMA_API_KEY=sg_...
+```
+
+```python
+from supagamma.integrations import pm_backtesting
+
+pm_backtesting.register()
+
+data = MarketDataConfig(
+    platform="polymarket",
+    data_type="book",
+    vendor="supagamma",
+    sources=("book:snapshots", "trades:fills"),  # the default; or "book:tape", "trades:none"
+)
+replays = (
+    BookReplay(
+        market_slug="will-ludvig-aberg-win-the-2026-masters-tournament",
+        start_time="2026-04-05T00:00:00Z",
+        end_time="2026-04-06T00:00:00Z",
+    ),
+)
+```
+
+Each snapshot becomes one `OrderBookDeltas` batch, merged with the fills in
+`ts_init` order, on the backtester's own L2 venue profile (passive-book fills,
+its Polymarket fee model). Markets are resolved through the backtester's
+`PolymarketDataLoader.from_market_slug`, like its other vendors; where
+Polymarket's API is unreachable, put `condition_id`, `token_id` and `outcome` in
+the replay's `metadata` and no Polymarket request is made. An empty window skips
+the replay; any other API error (key, plan, quota) stops the run. A full script is
+in [`examples/pm_backtesting_replay.py`](examples/pm_backtesting_replay.py).
+
 ## Big pulls: stream to disk, or export
 
 A download is read into memory by default (`result.content`), which is fine for a day of trades and not for a month of orderbook. Pass `save_to=` and the body is written to disk as it arrives, so memory stays flat whatever the size:
@@ -423,6 +466,10 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
   NautilusTrader `OrderBookDelta` / `TradeTick` objects, a `BinaryOption` builder
   matching the Polymarket adapter's instrument ids, and a `ParquetDataCatalog`
   writer. NautilusTrader is imported lazily; the base package gains no dependency.
+- `supagamma.integrations.pm_backtesting`: a `("polymarket", "book", "supagamma")`
+  replay adapter for evan-kolberg/prediction-market-backtesting (snapshots or the
+  delta tape, plus on-chain fills). The backtester is imported lazily, inside its
+  own environment.
 - `client.replay(market_id, start, end)`: order-book replay over
   `/v1/download/orderbook`, with `.at()`, `.books_at()`, an `interval=` grid and
   `.to_pandas()`. Pages oldest first with flat memory; sync and async.

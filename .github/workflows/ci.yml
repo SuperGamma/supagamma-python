@@ -49,9 +49,10 @@ jobs:
         run: pytest -q
 
   nautilus:
-    # The optional NautilusTrader integration. The test job above installs only
-    # `.[dev]`, so tests/test_nautilus.py skips there; this job installs the
-    # extra and runs it for real. NautilusTrader needs Python 3.12+.
+    # The optional NautilusTrader integrations. The test job above installs only
+    # `.[dev]`, so tests/test_nautilus.py and tests/test_pm_backtesting_nautilus.py
+    # skip there; this job installs the extra and runs them for real.
+    # NautilusTrader needs Python 3.12+.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +66,9 @@ jobs:
         run: pip install -e ".[dev,nautilus]"
 
       - name: Tests
-        run: pytest -q tests/test_nautilus.py tests/test_nautilus_optional.py
+        run: >-
+          pytest -q tests/test_nautilus.py tests/test_nautilus_optional.py
+          tests/test_pm_backtesting.py tests/test_pm_backtesting_nautilus.py
 
   build:
     runs-on: ubuntu-latest
