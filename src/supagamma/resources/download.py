@@ -319,6 +319,7 @@ def build_raw(
     end: datetime,
     format: str = "json",
     shape: str = "raw",
+    extended: bool = False,
     limit: int = 500_000,
 ) -> Call:
     if shape == "normalized" and data_type not in NORMALIZABLE_DATA_TYPES:
@@ -328,19 +329,18 @@ def build_raw(
             UserWarning,
             stacklevel=3,
         )
-    return call(
-        "GET",
-        "/v1/download/raw",
-        {
-            "data_type": data_type,
-            "start": _iso(start),
-            "end": _iso(end),
-            "format": format,
-            "shape": shape,
-            "limit": limit,
-        },
-        NEVER,
-    )
+    params: Dict[str, Any] = {
+        "data_type": data_type,
+        "start": _iso(start),
+        "end": _iso(end),
+        "format": format,
+        "shape": shape,
+        "limit": limit,
+    }
+    # Sent only when asked for, so a default request is unchanged on the wire.
+    if extended:
+        params["extended"] = True
+    return call("GET", "/v1/download/raw", params, NEVER)
 
 
 def build_raw_datasets() -> Call:
@@ -496,6 +496,8 @@ class BulkItem:
     timeframe: Optional[str] = None
     instrument_prefix: Optional[str] = None
     shape: str = "raw"
+    #: ``kind="raw"`` + ``shape="normalized"`` only; see :meth:`Download.raw`.
+    extended: bool = False
     start: Optional[datetime] = None
     end: Optional[datetime] = None
     format: str = "csv"
@@ -516,6 +518,8 @@ class BulkItem:
                 payload[key] = value
         if self.kind == "raw":
             payload["shape"] = self.shape
+            if self.extended:
+                payload["extended"] = True
         return payload
 
 
@@ -941,6 +945,7 @@ class Download(SyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: None = None,
     ) -> DownloadResult: ...
@@ -954,6 +959,7 @@ class Download(SyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: PathLike,
     ) -> DownloadedFile: ...
@@ -966,6 +972,7 @@ class Download(SyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
@@ -981,6 +988,12 @@ class Download(SyncResource):
         server then caps the underlying read at 50,000 *input* frames, and bills
         on real serialised bytes, so :meth:`raw_estimate` (which models the raw
         path) will understate it materially.
+
+        ``extended=True`` (``shape='normalized'`` ``polymarket_l2_deltas`` only)
+        appends three nullable columns after the default seven: ``hash`` (the
+        8-character book-hash prefix), ``best_bid`` and ``best_ask`` (on
+        price-change rows). The rows are larger, so the pull counts more bytes.
+        The server ignores it for other streams and for ``shape='raw'``.
         """
         return self._deliver(
             build_raw(
@@ -989,6 +1002,7 @@ class Download(SyncResource):
                 end=end,
                 format=format,
                 shape=shape,
+                extended=extended,
                 limit=limit,
             ),
             save_to,
@@ -1389,6 +1403,7 @@ class AsyncDownload(AsyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: None = None,
     ) -> DownloadResult: ...
@@ -1402,6 +1417,7 @@ class AsyncDownload(AsyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: PathLike,
     ) -> DownloadedFile: ...
@@ -1414,6 +1430,7 @@ class AsyncDownload(AsyncResource):
         *,
         format: str = "json",
         shape: str = "raw",
+        extended: bool = False,
         limit: int = 500_000,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
@@ -1424,6 +1441,7 @@ class AsyncDownload(AsyncResource):
                 end=end,
                 format=format,
                 shape=shape,
+                extended=extended,
                 limit=limit,
             ),
             save_to,
