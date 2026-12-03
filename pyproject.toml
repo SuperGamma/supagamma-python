@@ -131,3 +131,9 @@ ignore_missing_imports = true
 # the integration's tests run against the real package.
 module = ["nautilus_trader", "nautilus_trader.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# prediction-market-backtesting is not on PyPI: supagamma.integrations.pm_backtesting
+# imports it lazily, inside that project's environment, so its objects are Any here.
+module = ["prediction_market_extensions", "prediction_market_extensions.*"]
+ignore_missing_imports = true
