@@ -35,6 +35,7 @@ Create one in your [dashboard](https://supagamma.com/dashboard/api-keys). Keys l
 | `client.markets` | Market catalogue, stats, cost estimates |
 | `client.trades` | Raw fills, OHLCV bars, recent trades |
 | `client.series` | The stream catalogue and its estimates |
+| `client.coverage` | Do we hold a market? Days and record counts, never charges |
 | `client.download` | **Metered data delivery** — see below |
 | `client.exports` | Background exports for anything large: submit, poll, signed URL |
 | `client.orders` | Cart checkout with idempotency |
@@ -64,6 +65,35 @@ sent. The models are pinned to a snapshot of the API's published OpenAPI spec,
 so a server-side change fails this SDK's CI instead of drifting. Routes the API
 publishes no schema for, such as `markets.stats()` and the subscription
 endpoints, still return `Dict[str, Any]`.
+
+## Checking coverage
+
+Before you buy, check that we hold the market. `client.coverage.search()` returns
+first and last day, days held and record counts (no data values), on any plan,
+and never charges. The async client has the same method.
+
+```python
+offset = 0
+while True:
+    page = client.coverage.search(
+        "nfl kc", from_date="2026-11-01", to_date="2026-11-30", offset=offset
+    )
+    for market in page["data"]:
+        print(market["market_id"], market["first_date"], market["last_date"])
+    if not page["meta"]["has_more"]:
+        break
+    offset += page["meta"]["count"]
+```
+
+- Polymarket US (the default venue) is searched by the exchange's short market
+  codes, for example `"nfl kc"`, not full team names. New days appear the day
+  after.
+- `venue="polymarket"` searches market questions by words and takes no dates.
+- A venue that cannot be searched answers with `meta["supported"]` `False` and a
+  `meta["message"]`, not an error.
+- While the search is still being prepared the call raises
+  `ServiceUnavailableError` (503). That is not "no match": try again later
+  (`.retry_after`).
 
 ## Backtesting
 
@@ -458,6 +488,13 @@ SupaGamma(
 Pass `api_key` **or** `jwt`, never both — sending both makes the server silently use the key and ignore the JWT, so the SDK refuses it up front.
 
 ## Changes
+
+**Unreleased**
+
+- `client.coverage.search()` (`GET /v1/coverage/search`): check whether we hold a
+  market, by words, before buying. Sync and async.
+- A 503 whose `Retry-After` is longer than `max_retry_wait_seconds` is now raised
+  at once instead of being slept through, as a long 429 already was.
 
 **0.4.0**
 

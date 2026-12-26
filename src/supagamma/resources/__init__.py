@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from .account import Account, AsyncAccount
 from .billing import AsyncBilling, Billing
+from .coverage import AsyncCoverage, Coverage
 from .download import AsyncDownload, Download
 from .exports import AsyncExports, Exports
 from .markets import AsyncMarkets, Markets
@@ -31,6 +32,7 @@ NAMESPACES = {
     "public_markets": (PublicMarkets, AsyncPublicMarkets),
     "trades": (Trades, AsyncTrades),
     "series": (Series, AsyncSeries),
+    "coverage": (Coverage, AsyncCoverage),
     "download": (Download, AsyncDownload),
     "exports": (Exports, AsyncExports),
     "orders": (Orders, AsyncOrders),
