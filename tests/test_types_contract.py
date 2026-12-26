@@ -34,6 +34,7 @@ from supagamma import types as t
 from supagamma.resources import (
     account,
     billing,
+    coverage,
     download,
     exports,
     markets,
@@ -156,6 +157,9 @@ BUILDERS = [
     ),
     trades.build_recent(limit=10),
     series.build_list(),
+    coverage.build_search(
+        "nfl kc", venue="polymarket-us", from_date=START, to_date=END, limit=10, offset=0
+    ),
     series.build_get("polymarket:l2-delta-tape"),
     orders.build_list(limit=10),
     orders.build_pricing(),

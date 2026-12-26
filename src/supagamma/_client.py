@@ -48,6 +48,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only; no runtime import cycl
     from .replay import AsyncReplay, IntervalLike, Replay, TimeLike
     from .resources.account import Account, AsyncAccount
     from .resources.billing import AsyncBilling, Billing
+    from .resources.coverage import AsyncCoverage, Coverage
     from .resources.download import AsyncDownload, Download
     from .resources.exports import AsyncExports, Exports
     from .resources.markets import AsyncMarkets, Markets
@@ -259,7 +260,11 @@ class BaseClient:
                 return None
             return wait
         if isinstance(exc, ServiceUnavailableError):
-            return exc.retry_after if exc.retry_after is not None else _backoff(attempt)
+            if exc.retry_after is None:
+                return _backoff(attempt)
+            # As for the limiter: a long Retry-After (coverage search asks for an
+            # hour while it is being prepared) is surfaced, not slept through.
+            return exc.retry_after if exc.retry_after <= self.max_retry_wait_seconds else None
         return _backoff(attempt)
 
 
@@ -291,6 +296,7 @@ class SupaGamma(BaseClient):
     public_markets: PublicMarkets
     trades: Trades
     series: Series
+    coverage: Coverage
     download: Download
     exports: Exports
     orders: Orders
@@ -474,6 +480,7 @@ class AsyncSupaGamma(BaseClient):
     public_markets: AsyncPublicMarkets
     trades: AsyncTrades
     series: AsyncSeries
+    coverage: AsyncCoverage
     download: AsyncDownload
     exports: AsyncExports
     orders: AsyncOrders
