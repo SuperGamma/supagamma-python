@@ -489,12 +489,14 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
 
 ## Changes
 
-**Unreleased**
+**0.4.1**
 
 - `client.coverage.search()` (`GET /v1/coverage/search`): check whether we hold a
   market, by words, before buying. Sync and async.
 - A 503 whose `Retry-After` is longer than `max_retry_wait_seconds` is now raised
   at once instead of being slept through, as a long 429 already was.
+- Fix: the NautilusTrader trade replay did not know Polymarket's Exchange v3, so it
+  replayed the taker's own row as a second trade. Those rows are now left out.
 
 **0.4.0**
 

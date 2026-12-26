@@ -40,3 +40,8 @@ def test_use_without_the_extra_names_the_extra(monkeypatch: pytest.MonkeyPatch) 
 
 def test_exchange_addresses_are_lowercase() -> None:
     assert all(a == a.lower() and len(a) == 42 for a in sgn.EXCHANGE_ADDRESSES)
+
+
+def test_exchange_v3_taker_orders_are_known() -> None:
+    # Missing, its taker-order rows would be replayed as a second trade.
+    assert "0xe3333700ca9d93003f00f0f71f8515005f6c00aa" in sgn.EXCHANGE_ADDRESSES

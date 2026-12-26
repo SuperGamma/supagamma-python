@@ -126,6 +126,7 @@ EXCHANGE_ADDRESSES: FrozenSet[str] = frozenset(
         "0xc5d563a36ae78145c45a50134d48a1215220f80a",  # Neg-risk CTF Exchange v1
         "0xe111180000d2663c0091e4f400237545b87b996b",  # CTF Exchange v2 (from 2026-04-28)
         "0xe2222d279d744050d28e00520010520000310f59",  # Neg-risk CTF Exchange v2
+        "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",  # Exchange v3
     }
 )
 
