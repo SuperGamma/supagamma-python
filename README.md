@@ -489,7 +489,7 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
 
 ## Changes
 
-**Unreleased**
+**0.4.1**
 
 - `client.coverage.search()` (`GET /v1/coverage/search`): check whether we hold a
   market, by words, before buying. Sync and async.
