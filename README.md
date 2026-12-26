@@ -73,18 +73,16 @@ first and last day, days held and record counts (no data values), on any plan,
 and never charges. The async client has the same method.
 
 ```python
-page = client.coverage.search("nfl kc", from_date="2026-11-01", to_date="2026-11-30")
-for market in page["data"]:
-    print(market["market_id"], market["first_date"], market["last_date"])
-
-while page["meta"]["has_more"]:
-    meta = page["meta"]
+offset = 0
+while True:
     page = client.coverage.search(
-        "nfl kc",
-        from_date="2026-11-01",
-        to_date="2026-11-30",
-        offset=meta["offset"] + meta["count"],
+        "nfl kc", from_date="2026-11-01", to_date="2026-11-30", offset=offset
     )
+    for market in page["data"]:
+        print(market["market_id"], market["first_date"], market["last_date"])
+    if not page["meta"]["has_more"]:
+        break
+    offset += page["meta"]["count"]
 ```
 
 - Polymarket US (the default venue) is searched by the exchange's short market
