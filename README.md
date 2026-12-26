@@ -9,7 +9,7 @@ pip install supagamma
 ```python
 from supagamma import SupaGamma
 
-client = SupaGamma(api_key="sg_...")        # or set SUPAGAMMA_API_KEY
+client = SupaGamma(api_key="sg_...")  # or set SUPAGAMMA_API_KEY
 
 for market in client.markets.auto_paginate(limit=500):
     print(market["id"], market["question"])
@@ -55,8 +55,8 @@ response schema, the SDK also declares its shape as a `TypedDict` in
 from supagamma.types import Market
 
 market: Market = client.markets.get("1254468")
-market["trade_count"]      # int: the data you can buy
-market["volume"]           # Optional[float]: None when zero OR unknown
+market["trade_count"]  # int: the data you can buy
+market["volume"]  # Optional[float]: None when zero OR unknown
 ```
 
 Two rules hold for every model. A declared key is always present (a missing
@@ -167,16 +167,16 @@ from supagamma import SupaGamma
 client = SupaGamma(api_key="sg_...")
 replay = client.replay(
     "1254468",
-    start="2026-11-01T12:00:00Z",   # or a timezone-aware datetime
+    start="2026-11-01T12:00:00Z",  # or a timezone-aware datetime
     end="2026-11-01T13:00:00Z",
-    outcome="Yes",                  # or token_id=...; omit for every outcome
+    outcome="Yes",  # or token_id=...; omit for every outcome
 )
 
-for book in replay:                 # oldest first, one page at a time
+for book in replay:  # oldest first, one page at a time
     print(book.timestamp, book.best_bid, book.best_ask, book.spread)
 
-book = replay.at("2026-11-01T12:30:00Z")   # newest snapshot at or before that moment
-book.bids[:5]                               # [(price, size), ...], best first
+book = replay.at("2026-11-01T12:30:00Z")  # newest snapshot at or before that moment
+book.bids[:5]  # [(price, size), ...], best first
 ```
 
 - Each `BookState` has `timestamp`, `token_id`, `outcome`, `bids` (highest first),
@@ -236,7 +236,7 @@ from supagamma import SupaGamma
 from supagamma.integrations import nautilus as sgn
 
 client = SupaGamma(api_key="sg_...")
-instrument = sgn.binary_option(        # same id as Nautilus's Polymarket adapter
+instrument = sgn.binary_option(  # same id as Nautilus's Polymarket adapter
     condition_id="0x...", token_id="7132...", outcome="Yes", price_increment="0.01"
 )
 start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
@@ -355,7 +355,7 @@ A download is read into memory by default (`result.content`), which is fine for 
 file = client.download.trades(
     market_id="1254468", start=start, end=end, format="parquet", save_to="trades.parquet"
 )
-print(file.path, file.size)        # a DownloadedFile, which is also os.PathLike
+print(file.path, file.size)  # a DownloadedFile, which is also os.PathLike
 ```
 
 The write is all-or-nothing: bytes land in a temporary file that replaces the target only once the body is complete, a body shorter than the server declared is an error and not a file that looks fine, and the filename the server suggests can never choose the directory (`save_to` may be an existing directory). A streamed request that costs something is still never retried.
@@ -364,8 +364,8 @@ Anything that could outrun the ~100 seconds a synchronous request gets should be
 
 ```python
 job = client.exports.create(kind="trades", market_id="1254468", format="parquet")
-job = client.exports.wait(job["id"])                   # polls, backing off, until it succeeds
-client.exports.download(job["id"], "trades.parquet")   # streams it to disk
+job = client.exports.wait(job["id"])  # polls, backing off, until it succeeds
+client.exports.download(job["id"], "trades.parquet")  # streams it to disk
 ```
 
 `exports.wait` raises `ExportFailedError` if the job ends `failed` or `expired` (`.job["error"]` says why) and `ExportTimeoutError` if you run out of patience first; the latter cancels nothing. The request that fetches the signed URL carries none of your credentials. `exports.list()` and `exports.get(job_id)` are free reads.
@@ -395,11 +395,11 @@ Every `client.download.*` call except the two estimates is metered. On a subscri
 The reason is specific. The server meters *after* serialising your data but *before* the body finishes arriving, and the only protection against paying twice is a 7-day entitlement waiver matched on an exact parameter tuple. A retry that re-derives `end=datetime.now()` looks like a *different* request to that matcher and is metered again in full. If you retry a download yourself, freeze your parameters first and replay them byte-identically:
 
 ```python
-start, end = window()          # compute ONCE
+start, end = window()  # compute ONCE
 try:
     result = client.download.trades(market_id="546814", start=start, end=end)
 except supagamma.APITimeoutError:
-    time.sleep(2)              # the entitlement row is written in the background
+    time.sleep(2)  # the entitlement row is written in the background
     result = client.download.trades(market_id="546814", start=start, end=end)
 ```
 
@@ -409,9 +409,9 @@ except supagamma.APITimeoutError:
 try:
     client.download.orderbook(market_id="546814")
 except supagamma.RateLimitError as e:
-    time.sleep(e.retry_after)   # transient — the limiter
+    time.sleep(e.retry_after)  # transient — the limiter
 except supagamma.QuotaExceededError:
-    ...                         # a billing cap; retrying can never succeed
+    ...  # a billing cap; retrying can never succeed
 ```
 
 `RateLimitError` clears after `retry_after` seconds. `QuotaExceededError` — your monthly fair-use or free-tier cap — clears on a billing-period boundary, carries no `Retry-After`, and retrying it just burns limiter budget on top. They share a status code and nothing else, which is why they are separate classes.
@@ -423,7 +423,7 @@ A download that hits its row cap looks exactly like a complete one: no flag, no 
 ```python
 est = client.download.raw_estimate(data_type="polymarket_l2_deltas", start=start, end=end)
 if est["capped_by_limit"]:
-    ...   # narrow the window; paging cannot reach the rest
+    ...  # narrow the window; paging cannot reach the rest
 ```
 
 Downloads have no `offset`. A dataset larger than the cap is reachable only by narrowing `start`/`end`.
@@ -433,7 +433,7 @@ Downloads have no `offset`. A dataset larger than the cap is reachable only by n
 At roughly 2 KB per row, the default 100,000-row orderbook pull is about **200 MB**. That is a small slice of a subscription's monthly fair-use volume, but on a pay-as-you-go balance it is roughly \$990 at the \$5/MB metering rate (the per-MB rates are reference figures on a subscription, where nothing is billed per MB). The SDK warns when the metered estimate passes \$25 and lets you gate it:
 
 ```python
-client.download.confirm_cost = lambda usd: usd < 50    # abort anything above $50 of metering
+client.download.confirm_cost = lambda usd: usd < 50  # abort anything above $50 of metering
 ```
 
 ## Errors
@@ -459,9 +459,11 @@ Every exception that came from an HTTP response carries `.status_code`, `.code`,
 `client.orders.create()` is the one route with real idempotency protection, and it is a **body field**, not an `Idempotency-Key` header. The SDK generates a key for you and returns it:
 
 ```python
-order = client.orders.create([
-    supagamma.resources.orders.OrderItem(data_type="trades", market_id="546814"),
-])
+order = client.orders.create(
+    [
+        supagamma.resources.orders.OrderItem(data_type="trades", market_id="546814"),
+    ]
+)
 
 # On an ambiguous failure, replay with the SAME key — the server returns the
 # original order instead of charging again. The key is on the result, and, since
@@ -476,11 +478,11 @@ except (supagamma.APIConnectionError, supagamma.OrderStatusUnknownError) as exc:
 
 ```python
 SupaGamma(
-    api_key=None,               # env SUPAGAMMA_API_KEY
-    jwt=None,                   # env SUPAGAMMA_JWT — mutually exclusive with api_key
+    api_key=None,  # env SUPAGAMMA_API_KEY
+    jwt=None,  # env SUPAGAMMA_JWT — mutually exclusive with api_key
     base_url="https://api.supagamma.com",
     timeout=httpx.Timeout(connect=10, read=300, write=30, pool=10),
-    max_retries=3,              # applies only to safe reads
+    max_retries=3,  # applies only to safe reads
     max_retry_wait_seconds=60,  # refuse to block longer than this on a 429
 )
 ```
