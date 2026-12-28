@@ -8,7 +8,7 @@ retried, which parameter names go on the wire — are assertable without a serve
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -165,49 +165,96 @@ def test_the_confirm_hook_can_veto_an_expensive_pull_before_it_is_sent():
     assert seen and 989 < seen[0] < 991
 
 
+END = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
 @pytest.mark.parametrize(
-    ("kwargs", "rows"),
+    ("kwargs", "expected"),
     [
         # A window bounds a candle pull: two outcomes, one bar per interval.
-        ({"timeframe": "1d", "days": 27}, 56),
-        ({"timeframe": "1h", "days": 7}, 338),
-        ({"timeframe": "1m", "days": 2}, 5_762),
-        ({"timeframe": "1m"}, 89_280),  # no window: the server's 31-day cap
-        ({"timeframe": "1h"}, None),  # nothing bounds it: no estimate
-        ({"timeframe": "1h", "limit": 500}, 500),
-        ({"timeframe": "1m", "days": 30, "limit": 100}, 100),
+        ({"timeframe": "1d", "start": END - timedelta(days=27), "end": END}, (56, True)),
+        ({"timeframe": "1h", "start": END - timedelta(days=7), "end": END}, (338, True)),
+        ({"timeframe": "1m", "start": END - timedelta(days=2), "end": END}, (5_762, True)),
+        ({"timeframe": "1m"}, (89_280, True)),  # no window: the server's 31-day cap
+        ({"timeframe": "1h"}, (1_000_000, False)),  # unbounded: quiet, but estimated
+        ({"timeframe": "1h", "end": END}, (1_000_000, False)),
+        ({"timeframe": "1h", "limit": 1_000_000}, (1_000_000, True)),  # asked for
+        ({"timeframe": "1h", "limit": 500}, (500, True)),
+        ({"timeframe": "1d", "start": date(2026, 11, 29), "end": date(2026, 12, 1)}, (6, True)),
+        ({"timeframe": "1d", "start": datetime(2026, 11, 30), "end": END}, (4, True)),
+        ({"timeframe": "1h", "start": "2026-11-30"}, (1_000_000, False)),  # not a date
     ],
 )
-def test_a_candle_estimate_follows_the_window_not_the_default_limit(kwargs, rows):
-    end = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    start = end - timedelta(days=kwargs["days"]) if "days" in kwargs else None
-    estimate = download._ohlcv_rows(
-        kwargs.get("limit", 1_000_000), kwargs["timeframe"], start, end if start else None
-    )
-    assert estimate == rows
+def test_a_candle_estimate(kwargs, expected):
+    args = {"limit": download._OHLCV_DEFAULT_LIMIT, "start": None, "end": None, **kwargs}
+    assert download._ohlcv_rows(**args) == expected
 
 
-def test_a_window_with_one_naive_end_is_still_estimated():
-    start = datetime(2026, 12, 1)
-    end = datetime(2026, 12, 2, tzinfo=timezone.utc)
-    assert download._ohlcv_rows(1_000_000, "1d", start, end) == 4
+def test_a_start_without_an_end_runs_to_now():
+    start = datetime.now(timezone.utc) - timedelta(days=3, hours=1)
+    assert download._ohlcv_rows(download._OHLCV_DEFAULT_LIMIT, "1d", start, None) == (8, True)
 
 
-@respx.mock
-def test_a_default_candle_pull_does_not_warn_or_consult_the_hook():
-    respx.get("https://api.test/v1/download/ohlcv").mock(return_value=httpx.Response(200))
+async def _candles(use_async, confirm, **kwargs):
+    """One ``download.ohlcv`` on either client; returns the query that was sent."""
+    with respx.mock:
+        route = respx.get("https://api.test/v1/download/ohlcv").mock(
+            return_value=httpx.Response(200)
+        )
+        options = {"api_key": "sg_" + "a" * 32, "base_url": "https://api.test"}
+        if use_async:
+            async with AsyncSupaGamma(**options) as client:
+                client.download.confirm_cost = confirm
+                await client.download.ohlcv(market_id="1", **kwargs)
+        else:
+            with SupaGamma(**options) as client:
+                client.download.confirm_cost = confirm
+                client.download.ohlcv(market_id="1", **kwargs)
+        return dict(route.calls.last.request.url.params)
+
+
+BOTH_CLIENTS = pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+
+
+@BOTH_CLIENTS
+async def test_an_unbounded_candle_pull_still_reaches_the_hook_without_a_warning(use_async):
     seen = []
-    with SupaGamma(api_key="sg_" + "a" * 32, base_url="https://api.test") as client:
-        client.download.confirm_cost = seen.append
-        client.download.ohlcv(market_id="1")  # filterwarnings=error would raise
-    assert seen == []
+    # filterwarnings=error: a CostWarning would fail this.
+    params = await _candles(use_async, lambda usd: seen.append(usd) or True)
+    assert params["limit"] == "1000000"
+    assert seen == [download.estimate_cost_usd(1_000_000, "ohlcv")]
+    with pytest.raises(RuntimeError, match="cancelled by confirm_cost"):
+        await _candles(use_async, lambda usd: False)
 
 
-@respx.mock
-async def test_a_default_candle_pull_does_not_warn_on_the_async_client():
-    respx.get("https://api.test/v1/download/ohlcv").mock(return_value=httpx.Response(200))
-    async with AsyncSupaGamma(api_key="sg_" + "a" * 32, base_url="https://api.test") as client:
-        await client.download.ohlcv(market_id="1")
+@BOTH_CLIENTS
+async def test_an_explicit_limit_warns_even_when_it_equals_the_default(use_async):
+    with pytest.warns(download.CostWarning):
+        await _candles(use_async, None, limit=1_000_000)
+
+
+@BOTH_CLIENTS
+async def test_plain_dates_are_accepted_and_sent_as_before(use_async):
+    seen = []
+    params = await _candles(
+        use_async, seen.append, timeframe="1d", start=date(2026, 11, 1), end=date(2026, 11, 30)
+    )
+    assert (params["start"], params["end"]) == ("2026-11-01", "2026-11-30")
+    assert seen == []  # 60 rows: under the line
+
+
+@BOTH_CLIENTS
+async def test_a_large_window_warns_and_asks_the_hook(use_async):
+    seen = []
+    with pytest.warns(download.CostWarning):
+        await _candles(
+            use_async,
+            lambda usd: seen.append(usd) or True,
+            timeframe="1m",
+            start=END - timedelta(days=20),
+            end=END,
+        )
+    assert seen == [download.estimate_cost_usd(57_602, "ohlcv")]
 
 
 # --- the plan a checkout may ask for ---------------------------------------------

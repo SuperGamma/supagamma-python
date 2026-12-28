@@ -44,10 +44,10 @@ import os
 import warnings
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union, overload
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, overload
 
 import httpx
 
@@ -157,30 +157,53 @@ def _size_note(rows: int, data_type: str) -> str:
     )
 
 
-_OHLCV_DEFAULT_LIMIT = 1_000_000
+class _DefaultLimit(int):
+    """The ``limit`` of ``ohlcv`` when the caller passed none. It is an ``int`` in
+    every way; the type only lets an explicit 1,000,000 be told apart."""
+
+
+_OHLCV_DEFAULT_LIMIT = _DefaultLimit(1_000_000)
 _BAR_SECONDS = {"1m": 60, "1h": 3600, "1d": 86400}
+
+
+def _utc(value: Any) -> Optional[datetime]:
+    """A window edge as an aware datetime (a ``date`` is its midnight UTC), or
+    ``None`` for anything that is not a date."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    return None
 
 
 def _ohlcv_rows(
     limit: int, timeframe: str, start: Optional[datetime], end: Optional[datetime]
-) -> Optional[int]:
-    """Most rows a candle pull can return, or ``None`` when nothing bounds it.
+) -> Tuple[int, bool]:
+    """``(most rows a candle pull can return, whether that is worth a warning)``.
 
-    ``limit`` alone says little here: its default is far above what a market
-    holds. A window does bound it: one bar per interval for each of two outcomes.
+    A start bounds the window (``end`` defaults to now): one bar per interval for
+    each of two outcomes. With nothing to bound it, the only ceiling is ``limit``.
+    The hook still sees it; the warning stays quiet when it is the default limit,
+    which is far above what a market holds.
     """
+    bounds = []
     seconds = _BAR_SECONDS.get(timeframe)
-    if seconds is not None and start is not None and end is not None:
-        first, last = (t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in (start, end))
+    first = _utc(start)
+    last = datetime.now(timezone.utc) if end is None else _utc(end)
+    if seconds is not None and first is not None and last is not None:
         bars = max(0, int((last - first).total_seconds() // seconds) + 1)
-        return min(limit, bars * 2)
+        bounds.append(bars * 2)
     if timeframe == "1m":
         # The server serves at most 31 days of minute bars per request.
-        return min(limit, 31 * 24 * 60 * 2)
-    return None if limit == _OHLCV_DEFAULT_LIMIT else limit
+        bounds.append(31 * 24 * 60 * 2)
+    if bounds:
+        return min(limit, *bounds), True
+    return limit, not isinstance(limit, _DefaultLimit)
 
 
-def _maybe_warn_cost(rows: int, data_type: str, confirm: Optional[Any] = None) -> None:
+def _maybe_warn_cost(
+    rows: int, data_type: str, confirm: Optional[Any] = None, warn: bool = True
+) -> None:
     cost = estimate_cost_usd(rows, data_type)
     if cost < COST_WARN_THRESHOLD_USD:
         return
@@ -191,8 +214,9 @@ def _maybe_warn_cost(rows: int, data_type: str, confirm: Optional[Any] = None) -
     )
     if confirm is not None and not confirm(cost):
         raise RuntimeError(f"download cancelled by confirm_cost hook: {message}")
-    warnings.warn(message, CostWarning, stacklevel=4)
-    logger.warning(message)
+    if warn:
+        warnings.warn(message, CostWarning, stacklevel=4)
+        logger.warning(message)
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -730,7 +754,7 @@ class Download(SyncResource):
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
         format: str = "csv",
-        limit: int = 1_000_000,
+        limit: int = _OHLCV_DEFAULT_LIMIT,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
         """OHLCV bars.
@@ -740,9 +764,8 @@ class Download(SyncResource):
         (and older than 24h) is served free, subject to a monthly cap that
         raises :class:`~supagamma.FreeTierCapError`. ``1m``/``1h`` are charged.
         """
-        rows = _ohlcv_rows(limit, timeframe, start, end)
-        if rows is not None:
-            _maybe_warn_cost(rows, "ohlcv", self.confirm_cost)
+        rows, warn = _ohlcv_rows(limit, timeframe, start, end)
+        _maybe_warn_cost(rows, "ohlcv", self.confirm_cost, warn)
         return self._deliver(
             build_ohlcv(
                 market_id=market_id,
@@ -1226,12 +1249,11 @@ class AsyncDownload(AsyncResource):
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
         format: str = "csv",
-        limit: int = 1_000_000,
+        limit: int = _OHLCV_DEFAULT_LIMIT,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        rows = _ohlcv_rows(limit, timeframe, start, end)
-        if rows is not None:
-            _maybe_warn_cost(rows, "ohlcv", self.confirm_cost)
+        rows, warn = _ohlcv_rows(limit, timeframe, start, end)
+        _maybe_warn_cost(rows, "ohlcv", self.confirm_cost, warn)
         return await self._deliver(
             build_ohlcv(
                 market_id=market_id,

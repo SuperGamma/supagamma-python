@@ -493,7 +493,8 @@ Pass `api_key` **or** `jwt`, never both — sending both makes the server silent
 
 - The cost warning no longer quotes a dollar amount (per-MB purchases are retired).
   It gives the size ceiling against the monthly allowance. A candle pull is sized
-  from its window, so `download.ohlcv` with the default `limit` no longer warns.
+  from its window, and `download.ohlcv` with no window and the default `limit` no
+  longer warns (the `confirm_cost` hook is still asked).
 
 **0.4.1**
 
