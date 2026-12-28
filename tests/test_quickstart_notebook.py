@@ -22,6 +22,7 @@ import respx
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.cbook import is_math_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "examples" / "quickstart.ipynb"
@@ -129,6 +130,38 @@ def test_tries_the_next_market_when_one_has_no_candles(api):
     api["ohlcv"].mock(side_effect=respond)
     assert _run()["fig"].axes[0].get_title() == "Will B win?"
     assert api["ohlcv"].call_count == 2
+
+
+def test_dollar_signs_in_a_market_are_drawn_as_text(api):
+    market = {
+        "id": "1",
+        "question": "Will BTC be between $90,000 and $92,000?",
+        "outcomes": ["$1 to $2", "No"],
+    }
+    api["markets"].mock(return_value=httpx.Response(200, json=[market]))
+    namespace = _run()
+    namespace["fig"].canvas.draw()
+    axes = namespace["fig"].axes[0]
+    for text in (axes.title.get_text(), axes.yaxis.label.get_text()):
+        assert not is_math_text(text), text
+    assert axes.title.get_text().replace("\\$", "$") == market["question"]
+
+
+@pytest.mark.parametrize("days_apart", [5, None], ids=["no-shared-day", "one-side-only"])
+def test_nothing_to_add_up(api, capsys, days_apart):
+    def respond(request):
+        rows = json.loads(_candles(request).content)
+        for row in rows:
+            if row["outcome"] == 1 and days_apart:
+                later = datetime.fromisoformat(row["bucket"]) + timedelta(days=days_apart)
+                row["bucket"] = later.isoformat()
+        return httpx.Response(200, json=[r for r in rows if days_apart or r["outcome"] == 0])
+
+    api["ohlcv"].mock(side_effect=respond)
+    _run()
+    out = capsys.readouterr().out
+    assert "there is nothing to add up" in out
+    assert "nan" not in out
 
 
 @pytest.mark.parametrize(
