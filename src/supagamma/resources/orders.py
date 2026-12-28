@@ -97,7 +97,10 @@ def _create_payload(items: Sequence[OrderItem], idempotency_key: Optional[str]) 
 
 
 def estimate_cost_usd(record_count: int, data_type: str, pricing: Dict[str, Any]) -> float:
-    """Local cost estimate using a **fetched** ``pricing()`` payload.
+    """Local metering figure using a **fetched** ``pricing()`` payload.
+
+    Not a price on a subscription-only deployment, where per-MB purchases are
+    retired and a download counts toward the plan's monthly volume.
 
     Both maps in ``pricing()`` are open — keyed by ``data_catalog`` data-type
     strings that grow as streams are added — so unknown types fall back to the
@@ -166,7 +169,7 @@ class Orders(SyncResource):
         return self._json(build_pricing())
 
     def estimate_cost(self, record_count: int, data_type: str) -> float:
-        """Estimate a cost from live pricing (one extra request per call)."""
+        """The metering reference from live pricing (not a price; one extra request)."""
         return estimate_cost_usd(record_count, data_type, self.pricing())
 
 

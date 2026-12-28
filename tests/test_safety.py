@@ -8,10 +8,13 @@ retried, which parameter names go on the wire — are assertable without a serve
 from __future__ import annotations
 
 import inspect
+from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
+import respx
 
-from supagamma import SupaGamma, SupaGammaConfigError
+from supagamma import AsyncSupaGamma, SupaGamma, SupaGammaConfigError
 from supagamma._client import NEVER
 from supagamma._errors import (
     FairUseCapError,
@@ -135,15 +138,15 @@ def test_the_free_estimates_are_retryable():
 # --- the cost warning ---------------------------------------------------------------
 
 
-def test_the_cost_warning_gives_the_size_and_does_not_pretend_a_subscriber_pays_per_mb():
-    # 100,000 orderbook rows is ~198 MB. That is ~$990 of metering on a pay-as-you-go
-    # balance but only fair-use volume on a subscription, which is the production
-    # mode, so a bare "$990" would alarm people who will never be charged it.
+def test_the_cost_warning_gives_the_size_against_the_allowance_and_no_price():
+    # Per-MB purchases are retired, so a dollar figure would name a charge nobody
+    # pays. What a pull uses up is the plan's monthly volume.
     with pytest.warns(download.CostWarning) as record:
         download._maybe_warn_cost(100_000, "orderbook")
     message = str(record[0].message)
-    assert "198 MB" in message and "$989.91" in message
-    assert "fair-use" in message and "metering" in message
+    assert "198 MB" in message and "0.39% of the Professional plan's 50 GB" in message
+    assert "Free plan's is 10 MB" in message
+    assert "$" not in message
 
 
 def test_a_small_pull_does_not_warn():
@@ -160,6 +163,51 @@ def test_the_confirm_hook_can_veto_an_expensive_pull_before_it_is_sent():
     with pytest.raises(RuntimeError, match="cancelled by confirm_cost"):
         download._maybe_warn_cost(100_000, "orderbook", refuse)
     assert seen and 989 < seen[0] < 991
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "rows"),
+    [
+        # A window bounds a candle pull: two outcomes, one bar per interval.
+        ({"timeframe": "1d", "days": 27}, 56),
+        ({"timeframe": "1h", "days": 7}, 338),
+        ({"timeframe": "1m", "days": 2}, 5_762),
+        ({"timeframe": "1m"}, 89_280),  # no window: the server's 31-day cap
+        ({"timeframe": "1h"}, None),  # nothing bounds it: no estimate
+        ({"timeframe": "1h", "limit": 500}, 500),
+        ({"timeframe": "1m", "days": 30, "limit": 100}, 100),
+    ],
+)
+def test_a_candle_estimate_follows_the_window_not_the_default_limit(kwargs, rows):
+    end = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    start = end - timedelta(days=kwargs["days"]) if "days" in kwargs else None
+    estimate = download._ohlcv_rows(
+        kwargs.get("limit", 1_000_000), kwargs["timeframe"], start, end if start else None
+    )
+    assert estimate == rows
+
+
+def test_a_window_with_one_naive_end_is_still_estimated():
+    start = datetime(2026, 12, 1)
+    end = datetime(2026, 12, 2, tzinfo=timezone.utc)
+    assert download._ohlcv_rows(1_000_000, "1d", start, end) == 4
+
+
+@respx.mock
+def test_a_default_candle_pull_does_not_warn_or_consult_the_hook():
+    respx.get("https://api.test/v1/download/ohlcv").mock(return_value=httpx.Response(200))
+    seen = []
+    with SupaGamma(api_key="sg_" + "a" * 32, base_url="https://api.test") as client:
+        client.download.confirm_cost = seen.append
+        client.download.ohlcv(market_id="1")  # filterwarnings=error would raise
+    assert seen == []
+
+
+@respx.mock
+async def test_a_default_candle_pull_does_not_warn_on_the_async_client():
+    respx.get("https://api.test/v1/download/ohlcv").mock(return_value=httpx.Response(200))
+    async with AsyncSupaGamma(api_key="sg_" + "a" * 32, base_url="https://api.test") as client:
+        await client.download.ohlcv(market_id="1")
 
 
 # --- the plan a checkout may ask for ---------------------------------------------
