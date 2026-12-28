@@ -57,6 +57,11 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "respx>=0.21",
+    # tests/test_quickstart_notebook.py runs the example notebook.
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    # matplotlib's last 3.9 releases trip pyparsing 3.3 deprecations (errors under pytest).
+    "pyparsing<3.3; python_version < '3.10'",
     "mypy>=1.11",
     "ruff>=0.6",
 ]

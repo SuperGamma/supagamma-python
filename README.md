@@ -2,6 +2,10 @@
 
 Official Python SDK for the [SupaGamma](https://supagamma.com) API — institutional-grade historical data for prediction markets.
 
+**Try it in your browser:** the quickstart notebook goes from install to a chart on a free account.
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SuperGamma/supagamma-python/blob/main/examples/quickstart.ipynb)
+
 ```bash
 pip install supagamma
 ```
