@@ -412,7 +412,8 @@ class Billing(SyncResource):
         ``bytes_per_row``, ``free_tier_mb``, ``minimum_order_usd``,
         ``currency``). Treat the two rate maps as OPEN dicts keyed by data-type
         strings — the set grows as streams are added, and unknown keys fall back
-        server-side to 230 B/row at $1.00/MB.
+        server-side to 230 B/row at a
+        metering reference of 1 per MB (not a price).
         """
         if refresh or self._pricing_cache is None:
             data: Dict[str, Any] = self._json(build_pricing())

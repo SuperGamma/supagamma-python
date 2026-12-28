@@ -3,10 +3,9 @@
 Every method on this namespace except :meth:`Download.raw_datasets` and
 :meth:`Download.raw_estimate` is metered. On a pay-as-you-go deployment that debits
 your credit balance. On a subscription-only deployment
-(``client.billing.payg_enabled()`` is ``False``) an in-plan pull costs nothing per
-MB and counts toward the plan's monthly fair-use volume instead, and the ``$/MB``
-rates quoted below are metering references, not prices. Read this before using it
-in anything automated.
+(``client.billing.payg_enabled()`` is ``False``) nothing is billed per MB: an in-plan
+pull counts toward the plan's monthly fair-use volume. Read this before using it in
+anything automated.
 
 **Nothing here is ever retried automatically.** Each route passes ``NEVER``,
 regardless of the client's ``max_retries``. The reason is specific: the server
@@ -45,10 +44,10 @@ import os
 import warnings
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union, overload
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, overload
 
 import httpx
 
@@ -122,43 +121,102 @@ _RATE_PER_MB = {
     "snapshots": 8.00,
 }
 
-#: Warn above this estimated dollar cost.
+#: Warn above this estimate. It is in the units of :func:`estimate_cost_usd`, a
+#: metering reference rather than a price: 25 is 5 MB of orderbook rows.
 COST_WARN_THRESHOLD_USD = 25.0
 
 
 class CostWarning(UserWarning):
-    """A pull is estimated to cost more than :data:`COST_WARN_THRESHOLD_USD`."""
+    """A pull can be large: its estimate passes :data:`COST_WARN_THRESHOLD_USD`."""
 
 
 def estimate_cost_usd(rows: int, data_type: str) -> float:
-    """Local, approximate metered cost for ``rows`` of ``data_type``.
+    """Local, approximate metering figure for ``rows`` of ``data_type``.
 
-    Mirrors the server's formula (there is no free-tier allowance), but the
-    server re-counts on delivery, so treat this as an order-of-magnitude guide
-    for warnings — not as a quote. On a pay-as-you-go deployment it is dollars
-    off your balance; on a subscription it is a reference figure, because the pull
-    counts toward your plan's fair-use volume and is not billed per MB.
+    **Not a price.** Per-MB purchases are retired: a download is covered by your
+    plan and counts toward its monthly volume. This applies the server's per-MB
+    reference rate to the estimated size, and is what the warning threshold and
+    the ``confirm_cost`` hook compare. (Only a pay-as-you-go deployment, where
+    ``client.billing.payg_enabled()`` is ``True``, debits it as dollars.)
     """
     per_row = _BYTES_PER_ROW.get(data_type, 230)
     rate = _RATE_PER_MB.get(data_type, 1.00)
     return max(0.0, (rows * per_row) / 1_048_576) * rate
 
 
-def _maybe_warn_cost(rows: int, data_type: str, confirm: Optional[Any] = None) -> None:
+#: The Professional plan's monthly download allowance, in MB (annual billing: twice it).
+_PRO_MONTHLY_MB = 50 * 1024
+
+
+def _size_note(rows: int, data_type: str) -> str:
+    """``about N MB``, set against the monthly allowance."""
+    megabytes = rows * _BYTES_PER_ROW.get(data_type, 230) / 1_048_576
+    return (
+        f"about {megabytes:,.0f} MB ({megabytes / _PRO_MONTHLY_MB * 100:.2g}% of the "
+        "Professional plan's 50 GB monthly allowance; the Free plan's is 10 MB)"
+    )
+
+
+class _DefaultLimit(int):
+    """The ``limit`` of ``ohlcv`` when the caller passed none. It is an ``int`` in
+    every way; the type only lets an explicit 1,000,000 be told apart."""
+
+
+_OHLCV_DEFAULT_LIMIT = _DefaultLimit(1_000_000)
+_BAR_SECONDS = {"1m": 60, "1h": 3600, "1d": 86400}
+
+
+def _utc(value: Any) -> Optional[datetime]:
+    """A window edge as an aware datetime (a ``date`` is its midnight UTC), or
+    ``None`` for anything that is not a date."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    return None
+
+
+def _ohlcv_rows(
+    limit: int, timeframe: str, start: Optional[datetime], end: Optional[datetime]
+) -> Tuple[int, bool]:
+    """``(most rows a candle pull can return, whether that is worth a warning)``.
+
+    A start bounds the window (``end`` defaults to now): one bar per interval for
+    each of two outcomes. With nothing to bound it, the only ceiling is ``limit``.
+    The hook still sees it; the warning stays quiet when it is the default limit,
+    which is far above what a market holds.
+    """
+    bounds = []
+    seconds = _BAR_SECONDS.get(timeframe)
+    first = _utc(start)
+    last = datetime.now(timezone.utc) if end is None else _utc(end)
+    if seconds is not None and first is not None and last is not None:
+        bars = max(0, int((last - first).total_seconds() // seconds) + 1)
+        bounds.append(bars * 2)
+    if timeframe == "1m":
+        # The server serves at most 31 days of minute bars per request.
+        bounds.append(31 * 24 * 60 * 2)
+    if bounds:
+        return min(limit, *bounds), True
+    return limit, not isinstance(limit, _DefaultLimit)
+
+
+def _maybe_warn_cost(
+    rows: int, data_type: str, confirm: Optional[Any] = None, warn: bool = True
+) -> None:
     cost = estimate_cost_usd(rows, data_type)
     if cost < COST_WARN_THRESHOLD_USD:
         return
-    megabytes = rows * _BYTES_PER_ROW.get(data_type, 230) / 1_048_576
     message = (
-        f"This {data_type} pull requests up to {rows:,} rows, about {megabytes:,.0f} MB: "
-        f"roughly ${cost:,.2f} at the ${_RATE_PER_MB.get(data_type, 1.0):.2f}/MB metering "
-        f"rate (a subscription counts the MB toward its fair-use volume instead of "
-        f"billing it). Lower `limit` or narrow start/end if that is more than you intended."
+        f"This {data_type} pull can return up to {rows:,} rows, "
+        f"{_size_note(rows, data_type)}. That is a ceiling, and the file may be much "
+        "smaller. Lower `limit` or narrow start/end if it is more than you intended."
     )
     if confirm is not None and not confirm(cost):
         raise RuntimeError(f"download cancelled by confirm_cost hook: {message}")
-    warnings.warn(message, CostWarning, stacklevel=4)
-    logger.warning(message)
+    if warn:
+        warnings.warn(message, CostWarning, stacklevel=4)
+        logger.warning(message)
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -595,8 +653,9 @@ def _bulk_payload(items: Sequence[BulkItem]) -> Dict[str, Any]:
 class Download(SyncResource):
     """Metered data delivery. Every method here except the two estimates is metered."""
 
-    #: Optional hook: ``confirm_cost(estimated_usd) -> bool``. Return False to
-    #: abort before the request is sent.
+    #: Optional hook: ``confirm_cost(estimate) -> bool``. Return False to abort
+    #: before the request is sent. The argument is :func:`estimate_cost_usd` for
+    #: the most rows the pull can return (not a price).
     confirm_cost: Optional[Any] = None
 
     _datasets_cache: Optional[Any] = None
@@ -642,7 +701,7 @@ class Download(SyncResource):
         limit: int = 100_000,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        """Per-market fills. $3.00/MB.
+        """Per-market fills.
 
         **Both outcome tokens of the market arrive in ONE file**, told apart only
         by the ``market_id`` column (the outcome token id). There is no
@@ -695,17 +754,18 @@ class Download(SyncResource):
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
         format: str = "csv",
-        limit: int = 1_000_000,
+        limit: int = _OHLCV_DEFAULT_LIMIT,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        """OHLCV bars. $20.00/MB.
+        """OHLCV bars.
 
         The one per-market route with a free disposition: a non-subscriber
         pulling ``timeframe='1d'`` for a window entirely inside the last 30 days
         (and older than 24h) is served free, subject to a monthly cap that
         raises :class:`~supagamma.FreeTierCapError`. ``1m``/``1h`` are charged.
         """
-        _maybe_warn_cost(limit, "ohlcv", self.confirm_cost)
+        rows, warn = _ohlcv_rows(limit, timeframe, start, end)
+        _maybe_warn_cost(rows, "ohlcv", self.confirm_cost, warn)
         return self._deliver(
             build_ohlcv(
                 market_id=market_id,
@@ -752,10 +812,10 @@ class Download(SyncResource):
         limit: int = 100_000,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        """Full-depth L2 snapshots. $5.00/MB — **the expensive one**.
+        """Full-depth L2 snapshots — **the large one**.
 
-        At ~2 KB per row the default ``limit`` is on the order of **$990**. This
-        method warns loudly above :data:`COST_WARN_THRESHOLD_USD`; set
+        At ~2 KB per row the default ``limit`` allows about **200 MB**. This
+        method warns when the ceiling passes 5 MB; set
         ``client.download.confirm_cost`` to gate it programmatically.
 
         Rows carry nested ``bids``/``asks`` arrays. CSV renders those as Python
@@ -856,7 +916,7 @@ class Download(SyncResource):
         limit: int = 500_000,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        """Crypto-derivatives archive. trades $3 / greeks $12 / snapshots $8 per MB.
+        """Crypto-derivatives archive.
 
         Crypto capture is paused as a business decision, so this serves the
         historical archive only.
@@ -1189,10 +1249,11 @@ class AsyncDownload(AsyncResource):
         start: Optional[datetime] = None,
         end: Optional[datetime] = None,
         format: str = "csv",
-        limit: int = 1_000_000,
+        limit: int = _OHLCV_DEFAULT_LIMIT,
         save_to: Optional[PathLike] = None,
     ) -> Union[DownloadResult, DownloadedFile]:
-        _maybe_warn_cost(limit, "ohlcv", self.confirm_cost)
+        rows, warn = _ohlcv_rows(limit, timeframe, start, end)
+        _maybe_warn_cost(rows, "ohlcv", self.confirm_cost, warn)
         return await self._deliver(
             build_ohlcv(
                 market_id=market_id,

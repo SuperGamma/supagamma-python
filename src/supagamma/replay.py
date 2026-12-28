@@ -77,7 +77,7 @@ from ._errors import (
 )
 from .resources import download as _download
 from .resources._base import Call
-from .resources.download import CostWarning, build_orderbook, estimate_cost_usd
+from .resources.download import CostWarning, _size_note, build_orderbook, estimate_cost_usd
 from .resources.markets import _check_market_id
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -589,12 +589,10 @@ class _ReplayBase:
         cost = estimate_cost_usd(rows, "orderbook")
         if cost < _download.COST_WARN_THRESHOLD_USD:
             return warned
-        megabytes = rows * 2076 / 1_048_576
         message = (
             f"This replay reaches up to {rows:,} orderbook rows with its next page, "
-            f"about {megabytes:,.0f} MB: roughly ${cost:,.2f} at the $5.00/MB metering "
-            "rate (a subscription counts the MB toward its fair-use volume instead of "
-            "billing it). Narrow start/end if that is more than you intended."
+            f"{_size_note(rows, 'orderbook')}. Narrow start/end if that is more than "
+            "you intended."
         )
         hook = getattr(download, "confirm_cost", None)
         if hook is not None and not hook(cost):

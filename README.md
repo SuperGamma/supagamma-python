@@ -430,10 +430,10 @@ Downloads have no `offset`. A dataset larger than the cap is reachable only by n
 
 ### Orderbook data is large
 
-At roughly 2 KB per row, the default 100,000-row orderbook pull is about **200 MB**. That is a small slice of a subscription's monthly fair-use volume, but on a pay-as-you-go balance it is roughly \$990 at the \$5/MB metering rate (the per-MB rates are reference figures on a subscription, where nothing is billed per MB). The SDK warns when the metered estimate passes \$25 and lets you gate it:
+At roughly 2 KB per row, the default 100,000-row orderbook pull can be about **200 MB**. Nothing is billed per MB: a download counts toward your plan's monthly allowance (50 GB on Professional, 100 GB on annual, 10 MB on Free). The SDK warns before a pull whose ceiling is large (from 5 MB of orderbook rows) and lets you gate it. The hook receives a metering figure, the estimated MB times a per-type reference rate (5 for orderbook), not a price:
 
 ```python
-client.download.confirm_cost = lambda usd: usd < 50    # abort anything above $50 of metering
+client.download.confirm_cost = lambda estimate: estimate < 500    # orderbook: stop above 100 MB
 ```
 
 ## Errors
@@ -488,6 +488,13 @@ SupaGamma(
 Pass `api_key` **or** `jwt`, never both — sending both makes the server silently use the key and ignore the JWT, so the SDK refuses it up front.
 
 ## Changes
+
+**Unreleased**
+
+- The cost warning no longer quotes a dollar amount (per-MB purchases are retired).
+  It gives the size ceiling against the monthly allowance. A candle pull is sized
+  from its window, and `download.ohlcv` with no window and the default `limit` no
+  longer warns (the `confirm_cost` hook is still asked).
 
 **0.4.1**
 
